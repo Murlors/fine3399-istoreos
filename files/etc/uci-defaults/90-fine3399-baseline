@@ -50,4 +50,13 @@ if [ -x /etc/init.d/avahi-daemon ]; then
 	/etc/init.d/avahi-daemon enable || true
 fi
 
+# Distribute eth0/eth1/USB3/NVMe IRQs across RK3399's 6 cores.
+if uci -q show irqbalance.irqbalance >/dev/null 2>&1; then
+	uci -q set irqbalance.irqbalance.enabled='1'
+	uci -q commit irqbalance
+fi
+if [ -x /etc/init.d/irqbalance ]; then
+	/etc/init.d/irqbalance enable || true
+fi
+
 exit 0

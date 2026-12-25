@@ -8,6 +8,13 @@ CONFIG_TARGET_ROOTFS_PARTSIZE=256
 CONFIG_TARGET_ROOTFS_SQUASHFS=y
 # CONFIG_TARGET_ROOTFS_EXT4FS is not set
 
+# Official iStoreOS branding and domestic CERNET mirror (auto-routes to USTC/TUNA/NJU)
+CONFIG_VERSIONOPT=y
+CONFIG_VERSION_DIST="iStoreOS"
+CONFIG_VERSION_REPO="https://mirrors.cernet.edu.cn/openwrt/releases/%V"
+# CONFIG_VERSION_CODE_FILENAMES is not set
+# CONFIG_VERSION_FILENAMES is not set
+
 # iStoreOS core, store, QuickStart, OTA, and Chinese LuCI
 # xz-utils satisfies tar's Kconfig constraint (!(PACKAGE_TAR_XZ) || PACKAGE_xz-utils),
 # which luci-app-store and luci-app-quickstart depend on.
@@ -44,12 +51,19 @@ CONFIG_PACKAGE_kmod-tun=y
 CONFIG_PACKAGE_kmod-inet-diag=y
 CONFIG_PACKAGE_kmod-nft-tproxy=y
 CONFIG_PACKAGE_kmod-nft-socket=y
+CONFIG_PACKAGE_kmod-tcp-bbr=y
+CONFIG_PACKAGE_irqbalance=y
 CONFIG_PACKAGE_bash=y
 CONFIG_PACKAGE_curl=y
 CONFIG_PACKAGE_ca-bundle=y
 CONFIG_PACKAGE_unzip=y
 CONFIG_PACKAGE_luci-app-upnp=y
 CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y
+CONFIG_PACKAGE_luci-app-cpufreq=y
+CONFIG_PACKAGE_luci-i18n-cpufreq-zh-cn=y
+CONFIG_PACKAGE_etherwake=y
+CONFIG_PACKAGE_luci-app-wol=y
+CONFIG_PACKAGE_luci-i18n-wol-zh-cn=y
 CONFIG_PACKAGE_luci-app-ddns=y
 CONFIG_PACKAGE_ddns-scripts=y
 CONFIG_PACKAGE_ddns-scripts-cloudflare=y
@@ -83,6 +97,14 @@ CONFIG_PACKAGE_avahi-utils=y
 CONFIG_PACKAGE_openssh-sftp-server=y
 CONFIG_PACKAGE_rsync=y
 CONFIG_PACKAGE_btrfs-progs=y
+CONFIG_PACKAGE_kmod-fs-exfat=y
+CONFIG_PACKAGE_kmod-fs-ntfs3=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_kmod-nls-utf8=y
+CONFIG_PACKAGE_kmod-nls-cp437=y
+CONFIG_PACKAGE_kmod-usb-storage-uas=y
+CONFIG_PACKAGE_kmod-fuse=y
+CONFIG_PACKAGE_kmod-hwmon-drivetemp=y
 CONFIG_PACKAGE_smartmontools=y
 CONFIG_PACKAGE_nvme-cli=y
 CONFIG_PACKAGE_block-mount=y
