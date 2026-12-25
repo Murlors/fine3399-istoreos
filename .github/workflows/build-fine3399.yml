@@ -1,0 +1,281 @@
+name: Build Fine3399 iStoreOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_scope:
+        description: "Build scope: full firmware image or fast board-only check (kernel + DTS + U-Boot + LCD/Wi-Fi)"
+        required: false
+        default: full
+        type: choice
+        options:
+          - full
+          - board-only
+      ota_url_base:
+        description: "Optional OTA base URL override (empty uses upstream.lock.json default)"
+        required: false
+        type: string
+      rebuild_toolchain:
+        description: "Force rebuild of persistent toolchain-cache Release"
+        required: false
+        default: false
+        type: boolean
+      publish_ota:
+        description: "Publish firmware & OTA metadata to the 'ota' Release tag"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-fine3399-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run repository tests
+        run: make test
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TZ: Asia/Shanghai
+      CCACHE_DIR: ${{ github.workspace }}/build/istoreos/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "1"
+      CCACHE_COMPRESSLEVEL: "6"
+      CCACHE_SLOPPINESS: time_macros
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -a -f || true
+          df -h
+
+      - name: Install OpenWrt/iStoreOS build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools python3-pyelftools \
+            rsync swig unzip zlib1g-dev file wget curl ccache zstd qemu-utils \
+            device-tree-compiler jq
+
+      - name: Prepare locked iStoreOS source tree
+        run: |
+          ./scripts/prepare-source.sh --lock upstream.lock.json --workdir build/istoreos --skip-feeds
+
+      - name: Compute deterministic cache keys
+        id: keys
+        run: |
+          tc_hash=$(git -C build/istoreos rev-parse HEAD:tools HEAD:toolchain | sha256sum | cut -c1-12)
+          ow_ver=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["anchor"]["openwrt_version"])')
+          dl_hash=$(sha256sum upstream.lock.json configs/fine3399.diffconfig | sha256sum | cut -c1-12)
+          asset="toolchain-fine3399-ubuntu2404-${ow_ver}-${tc_hash}.tar.zst"
+          echo "tc_hash=$tc_hash" >> "$GITHUB_OUTPUT"
+          echo "dl_hash=$dl_hash" >> "$GITHUB_OUTPUT"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          echo "Toolchain cache asset: $asset"
+
+      - name: Restore source download cache (dl/)
+        id: dl_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: build/istoreos/dl
+          key: fine3399-dl-v1-${{ steps.keys.outputs.dl_hash }}
+          restore-keys: |
+            fine3399-dl-v1-
+
+      - name: Restore compiler cache (.ccache)
+        id: ccache_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: build/istoreos/.ccache
+          key: fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
+          restore-keys: |
+            fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-
+            fine3399-ccache-v1-
+
+      - name: Restore persistent toolchain-cache from GitHub Release
+        id: tc_restore
+        if: inputs.rebuild_toolchain != true
+        run: |
+          asset="${{ steps.keys.outputs.asset }}"
+          if gh release download toolchain-cache --pattern "$asset" --dir /tmp 2>/dev/null; then
+            echo "==> Extracting persistent toolchain cache: $asset"
+            tar --zstd -xf "/tmp/$asset" -C build/istoreos
+            rm -f "/tmp/$asset"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "==> No matching persistent toolchain cache ($asset); will compile and publish"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update feeds and apply Fine3399 native board support
+        env:
+          OTA_OVERRIDE: ${{ inputs.ota_url_base }}
+        run: |
+          (cd build/istoreos && ./scripts/feeds update -a && ./scripts/feeds install -a)
+          args="--lock upstream.lock.json --workdir build/istoreos"
+          if [ -n "$OTA_OVERRIDE" ]; then
+            args="$args --ota-url-base $OTA_OVERRIDE"
+          fi
+          # shellcheck disable=SC2086
+          ./scripts/apply.sh $args
+
+      - name: Compile and persist toolchain-cache when missed
+        if: steps.tc_restore.outputs.hit != 'true'
+        run: |
+          ./scripts/build-firmware.sh \
+            --lock upstream.lock.json \
+            --workdir build/istoreos \
+            --ccache \
+            --toolchain-only
+
+          # Archive full staging_dir right after toolchain/install so host tools,
+          # cross-compiler, target-* skeletons, and .prepared stamps stay intact.
+          asset="${{ steps.keys.outputs.asset }}"
+          tar --zstd -cf "/tmp/$asset" -C build/istoreos staging_dir
+          ls -lh "/tmp/$asset"
+          if ! gh release view toolchain-cache >/dev/null 2>&1; then
+            gh release create toolchain-cache \
+              --title "Persistent Toolchain Cache" \
+              --notes "Auto-managed prebuilt host tools & aarch64 musl toolchain for Fine3399 iStoreOS builds." \
+              --prerelease
+          fi
+          gh release upload toolchain-cache "/tmp/$asset" --clobber
+          rm -f "/tmp/$asset"
+
+      - name: Build Fine3399 firmware (fast-fail board stage + world)
+        env:
+          BUILD_SCOPE: ${{ inputs.build_scope || 'full' }}
+        run: |
+          scope_arg=""
+          if [ "$BUILD_SCOPE" = "board-only" ]; then
+            scope_arg="--board-only"
+          fi
+          # shellcheck disable=SC2086
+          ./scripts/build-firmware.sh \
+            --lock upstream.lock.json \
+            --workdir build/istoreos \
+            --dist dist \
+            --ccache \
+            --skip-toolchain \
+            $scope_arg
+
+      - name: Verify firmware partition table, DTB, and core baseline
+        if: inputs.build_scope != 'board-only'
+        run: |
+          python3 tools/verify_image.py --dist dist
+
+      - name: Prepare cache save state and enforce ccache size cap
+        id: cache_state
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f build/istoreos/.dl-complete ]; then
+            echo "dl_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dl_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d build/istoreos/.ccache ] && [ -n "$(find build/istoreos/.ccache -type f -print -quit 2>/dev/null)" ]; then
+            ccache -M 2G -c || true
+            ccache -s || true
+            echo "ccache_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ccache_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save complete source download cache (dl/) even on compile failure
+        if: ${{ !cancelled() && steps.dl_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.dl_ready == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/istoreos/dl
+          key: fine3399-dl-v1-${{ steps.keys.outputs.dl_hash }}
+
+      - name: Save compiler cache (.ccache) even on failure
+        if: ${{ !cancelled() && steps.cache_state.outputs.ccache_ready == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/istoreos/.ccache
+          key: fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
+
+      - name: Upload failure build logs for fast diagnosis
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-logs-${{ github.run_number }}
+          path: |
+            build/istoreos/logs/
+            build/istoreos/.config
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Upload board-only artifacts
+        if: inputs.build_scope == 'board-only'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fine3399-board-check-${{ github.run_number }}
+          path: dist/board-check/
+          retention-days: 7
+
+      - name: Upload firmware build artifact
+        if: inputs.build_scope != 'board-only'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fine3399-istoreos-${{ github.run_number }}
+          path: dist/
+          retention-days: 14
+
+      - name: Publish tagged GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.build_scope != 'board-only'
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release create "$tag" dist/* \
+            --title "Fine3399 iStoreOS $tag" \
+            --notes-file dist/build-manifest.json \
+            || gh release upload "$tag" dist/* --clobber
+
+      - name: Update native iStoreOS OTA Release channel
+        if: (startsWith(github.ref, 'refs/tags/v') || inputs.publish_ota == true) && inputs.build_scope != 'board-only'
+        run: |
+          img=$(find dist -maxdepth 1 -name '*-fine3399-squashfs-sysupgrade.img.gz' | head -n 1)
+          mkdir -p /tmp/ota
+          existing_arg=""
+          if gh release download ota --pattern "version.index.v2" --dir /tmp/ota 2>/dev/null; then
+            existing_arg="--existing-index /tmp/ota/version.index.v2"
+          fi
+          # shellcheck disable=SC2086
+          python3 tools/generate_ota_metadata.py \
+            --manifest dist/build-manifest.json \
+            --image "$img" \
+            --output-dir /tmp/ota \
+            $existing_arg
+
+          if ! gh release view ota >/dev/null 2>&1; then
+            gh release create ota \
+              --title "Fine3399 iStoreOS OTA Channel" \
+              --notes "Native iStoreOS OTA feed (version.latest.v2 / version.index.v2)."
+          fi
+          gh release upload ota \
+            "$img" \
+            /tmp/ota/version.latest.v2 \
+            /tmp/ota/version.index.v2 \
+            dist/build-manifest.json \
+            dist/SHA256SUMS \
+            --clobber

@@ -1,0 +1,15 @@
+# Build and download caches
+/build/
+/dist/
+/dl/
+/openwrt/
+/istoreos/
+/out/
+
+# Python / OS noise
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+*.swp
+*.tmp

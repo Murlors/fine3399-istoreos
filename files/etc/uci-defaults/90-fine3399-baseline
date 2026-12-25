@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+
+uci -q batch <<'EOF'
+set system.@system[0].hostname='Fine3399'
+set system.@system[0].zonename='Asia/Shanghai'
+set system.@system[0].timezone='CST-8'
+commit system
+EOF
+
+# Load BCM43362 SDIO early on first boot so wireless UCI is generated cleanly,
+# while keeping the radio disabled until an encrypted SSID is configured.
+modprobe brcmfmac feature_disable=0x282000 2>/dev/null || true
+wifi_wait=0
+while [ "$wifi_wait" -lt 10 ] && ! ls /sys/class/ieee80211/phy* >/dev/null 2>&1; do
+	sleep 1
+	wifi_wait=$((wifi_wait + 1))
+done
+
+if ls /sys/class/ieee80211/phy* >/dev/null 2>&1 && \
+	! uci -q show wireless | grep -q '=wifi-device'; then
+	wifi config
+fi
+
+for radio in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
+	uci -q set "wireless.${radio}.country=CN"
+	uci -q set "wireless.${radio}.disabled=1"
+done
+for iface in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+	uci -q set "wireless.${iface}.disabled=1"
+done
+uci -q commit wireless
+
+if [ -x /etc/init.d/fine3399-wifi ]; then
+	/etc/init.d/fine3399-wifi enable || true
+fi
+
+# Services requiring deployment policy stay off on first boot until configured.
+for service in dockerd samba4 wsdd2 miniupnpd; do
+	[ -x "/etc/init.d/${service}" ] && "/etc/init.d/${service}" disable || true
+done
+
+if uci -q show dockerd.globals >/dev/null 2>&1; then
+	uci -q delete dockerd.globals.registry_mirrors || true
+	uci -q add_list dockerd.globals.registry_mirrors='https://docker.1panel.live'
+	uci -q commit dockerd
+fi
+
+if [ -x /etc/init.d/avahi-daemon ]; then
+	/etc/init.d/avahi-daemon enable || true
+fi
+
+exit 0

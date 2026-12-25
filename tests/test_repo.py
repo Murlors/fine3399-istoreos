@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import gzip
+import json
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from tools import check_upstream, generate_ota_metadata, mkpatch, verify_image
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class RepoContractTests(unittest.TestCase):
+    def test_upstream_lock_schema_and_pins(self) -> None:
+        lock = json.loads((REPO_ROOT / "upstream.lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(lock["schema"], 1)
+        self.assertEqual(lock["istoreos"]["branch"], "istoreos-25.12")
+        self.assertRegex(lock["istoreos"]["commit"], r"^[0-9a-f]{40}$")
+        self.assertGreaterEqual(len(lock["feeds"]), 10)
+        for feed in lock["feeds"]:
+            self.assertRegex(feed["commit"], r"^[0-9a-f]{40}$")
+            self.assertTrue(feed["url"].startswith("https://"))
+
+    def test_core_board_safety_invariants(self) -> None:
+        """Guard hardware/boot invariants without locking down optional packages."""
+        kernel_dts = (REPO_ROOT / "board/kernel/rk3399-fine3399.dts").read_text(encoding="utf-8")
+        uboot_dts = (REPO_ROOT / "board/uboot/rk3399-fine3399.dts").read_text(encoding="utf-8")
+        uboot_dtsi = (REPO_ROOT / "board/uboot/rk3399-fine3399-u-boot.dtsi").read_text(encoding="utf-8")
+        uboot_defconfig = (REPO_ROOT / "board/uboot/fine3399-rk3399_defconfig").read_text(encoding="utf-8")
+        kcfg = (REPO_ROOT / "board/kernel/config-6.12.append").read_text(encoding="utf-8")
+
+        # Kernel DTS must include upstream rk3399, keep router firewall mode, and declare LCD.
+        self.assertIn("#include <rockchip/rk3399.dtsi>", kernel_dts)
+        self.assertIn('default-firewall = "router";', kernel_dts)
+        self.assertIn('compatible = "fine3399,st7735s";', kernel_dts)
+
+        # U-Boot must keep 0.95 V LPDDR4 rail override and avoid removed 2025.10 symbols.
+        self.assertIn('#include "rk3399.dtsi"', uboot_dts)
+        self.assertIn("regulator-min-microvolt = <950000>;", uboot_dtsi)
+        self.assertNotIn("CONFIG_SPL_PAD_TO", uboot_defconfig)
+        self.assertNotIn("CONFIG_SYS_RELOC_GD_ENV_ADDR", uboot_defconfig)
+        self.assertNotIn("CONFIG_DM_VIDEO", uboot_defconfig)
+
+        # SARADC stays modular (kmod-iio-rockchip-saradc) to avoid .ko packaging conflicts.
+        self.assertNotIn("CONFIG_ROCKCHIP_SARADC=y", kcfg)
+
+    def test_apply_script_is_idempotent_on_mock_istoreos_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp) / "istoreos"
+            (workdir / "target/linux/rockchip/image").mkdir(parents=True)
+            (workdir / "target/linux/rockchip/armv8/base-files/lib/upgrade").mkdir(parents=True)
+            (workdir / "package/boot/uboot-rockchip/patches").mkdir(parents=True)
+
+            (workdir / "target/linux/rockchip/image/armv8.mk").write_text(
+                "define Device/rk3399\n  SOC := rk3399\nendef\n",
+                encoding="utf-8",
+            )
+            (workdir / "target/linux/rockchip/modules.mk").write_text(
+                "define KernelPackage/drm-rockchip\n  KCONFIG:= \\\n\tCONFIG_ROCKCHIP_VOP=n \\\n\tCONFIG_ROCKCHIP_VOP2=y\nendef\n",
+                encoding="utf-8",
+            )
+            (workdir / "target/linux/rockchip/armv8/config-6.12").write_text(
+                "# CONFIG_ROCKCHIP_SARADC is not set\nCONFIG_SPI_ROCKCHIP=y\n",
+                encoding="utf-8",
+            )
+            (workdir / "package/boot/uboot-rockchip/Makefile").write_text(
+                "define U-Boot/rk3399/Default\n  BUILD_SUBTARGET:=armv8\nendef\n\n"
+                "UBOOT_TARGETS := \\\n  nanopi-r4s-rk3399\n",
+                encoding="utf-8",
+            )
+            (workdir / "target/linux/rockchip/armv8/base-files/lib/upgrade/ota.sh").write_text(
+                "export_ota_url() {\n\tcase \"$board\" in\n\t*)\n\t\treturn 1\n\t\t;;\n\tesac\n}\n",
+                encoding="utf-8",
+            )
+            (workdir / "feeds.conf").write_text("src-git packages https://example.com/p.git\n", encoding="utf-8")
+
+            cmd = [
+                str(REPO_ROOT / "scripts/apply.sh"),
+                "--lock",
+                str(REPO_ROOT / "upstream.lock.json"),
+                "--workdir",
+                str(workdir),
+                "--ota-url-base",
+                "https://example.invalid/ota",
+            ]
+            subprocess.run(cmd, check=True)
+            # Run a second time to assert strict idempotency.
+            subprocess.run(cmd, check=True)
+
+            armv8_mk = (workdir / "target/linux/rockchip/image/armv8.mk").read_text(encoding="utf-8")
+            self.assertEqual(armv8_mk.count("define Device/rumu3f_fine3399"), 1)
+
+            modules_mk = (workdir / "target/linux/rockchip/modules.mk").read_text(encoding="utf-8")
+            self.assertIn("CONFIG_ROCKCHIP_VOP=y", modules_mk)
+            self.assertNotIn("CONFIG_ROCKCHIP_VOP=n", modules_mk)
+
+            cfg = (workdir / "target/linux/rockchip/armv8/config-6.12").read_text(encoding="utf-8")
+            self.assertEqual(cfg.count("CONFIG_STAGING=y"), 1)
+
+            uboot_mk = (workdir / "package/boot/uboot-rockchip/Makefile").read_text(encoding="utf-8")
+            self.assertEqual(uboot_mk.count("define U-Boot/fine3399-rk3399"), 1)
+            self.assertEqual(uboot_mk.count("  fine3399-rk3399 \\"), 1)
+
+            ota = (workdir / "target/linux/rockchip/armv8/base-files/lib/upgrade/ota.sh").read_text(encoding="utf-8")
+            self.assertEqual(ota.count('export -n OTA_URL_BASE="https://example.invalid/ota"'), 1)
+
+            patch_text = (workdir / "package/boot/uboot-rockchip/patches/999-add-fine3399.patch").read_text(encoding="utf-8")
+            self.assertIn("+++ b/configs/fine3399-rk3399_defconfig", patch_text)
+            self.assertIn("+++ b/dts/upstream/src/arm64/rockchip/rk3399-fine3399.dts", patch_text)
+            self.assertIn("+++ b/arch/arm/dts/rk3399-fine3399-u-boot.dtsi", patch_text)
+
+            self.assertTrue((workdir / "target/linux/rockchip/dts/rk3399/rk3399-fine3399.dts").is_file())
+            self.assertTrue((workdir / "files/etc/board.d/99_fine3399").is_file())
+            self.assertTrue((workdir / "files/lib/preinit/79_expand_fine3399_overlay").is_file())
+
+    def test_upstream_parsers(self) -> None:
+        sample_ver = (
+            "[istoreos-25.12.7-2026122401-r4s-squashfs.img.gz](istoreos-25.12.7-2026122401-r4s-squashfs.img.gz)\n"
+            "SHA256: abc\n"
+        )
+        self.assertEqual(
+            check_upstream.parse_version_latest(sample_ver),
+            ("25.12.7", "25.12.7-2026122401"),
+        )
+        sample_feeds = "src-git packages https://github.com/jjm2473/packages.git^" + "a" * 40 + "\n"
+        parsed = check_upstream.parse_feeds_buildinfo(sample_feeds)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["name"], "packages")
+
+    def test_verify_image_and_ota_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+
+            # Use non-exact ptgen-aligned partition sizes (e.g. 64 MiB + 1 MiB, 256 MiB)
+            # to verify range checks don't false-fail on alignment rounding.
+            p1_lba = verify_image.EXPECTED_BOOT_LBA
+            p1_cnt = (65 * 1024 * 1024) // verify_image.SECTOR_SIZE
+            p2_lba = p1_lba + p1_cnt
+            p2_cnt = (256 * 1024 * 1024) // verify_image.SECTOR_SIZE
+            p3_lba = p2_lba + p2_cnt
+            p3_cnt = 4096
+
+            total_bytes = (p3_lba + 2) * verify_image.SECTOR_SIZE
+            buf = bytearray(total_bytes)
+            buf[64 * 512 : 64 * 512 + 4] = b"RKNS"
+            buf[510:512] = b"\x55\xaa"
+            struct.pack_into("<BBBBBBBBII", buf, 446, 0, 0, 0, 0, 0x83, 0, 0, 0, p1_lba, p1_cnt)
+            struct.pack_into("<BBBBBBBBII", buf, 462, 0, 0, 0, 0, 0x83, 0, 0, 0, p2_lba, p2_cnt)
+            struct.pack_into("<BBBBBBBBII", buf, 478, 0, 0, 0, 0, 0x83, 0, 0, 0, p3_lba, p3_cnt)
+            buf[p2_lba * 512 : p2_lba * 512 + 4] = verify_image.SQUASHFS_MAGIC
+            buf[p3_lba * 512 : p3_lba * 512 + 8] = verify_image.ISTOREOS_RESET_MAGIC
+
+            img_gz = dist / "istoreos-25.12.7-2026122518-fine3399-squashfs-sysupgrade.img.gz"
+            with gzip.open(img_gz, "wb", compresslevel=1) as fh:
+                fh.write(buf)
+
+            manifest = dist / "packages.manifest"
+            manifest.write_text(
+                "\n".join(
+                    [
+                        "kernel - 6.12.122~abc-r1",
+                        "uhttpd - 2026.11.05~93b05e0b-r4",
+                        "dropbear - 2026.95-r2",
+                        "kmod-fine3399-st7735s - 1.0-r1",
+                        "fine3399-lcd - 1.0-r1",
+                        "kmod-usb-net-rtl8152 - 6.12.122-r1",
+                        "luci-app-store - 0.2.1-r1",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            info = verify_image.verify_sysupgrade_image(img_gz)
+            self.assertEqual(info["p2"]["magic"], "hsqs")
+            self.assertEqual(info["p3"]["magic"], "RESET000")
+            pkgs = verify_image.verify_manifest(manifest)
+            self.assertEqual(pkgs["dropbear"], "2026.95-r2")
+
+            build_manifest = dist / "build-manifest.json"
+            build_manifest.write_text(
+                json.dumps(
+                    {
+                        "version": "25.12.7-2026122518",
+                        "openwrt_version": "25.12.7",
+                        "anchor_release": "25.12.7-2026122401",
+                        "istoreos_commit": "db43fe325d6b4d3e61877392ca0c6b6e9f42223e",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ota_dir = Path(tmp) / "ota"
+            subprocess.run(
+                [
+                    "python3",
+                    str(REPO_ROOT / "tools/generate_ota_metadata.py"),
+                    "--manifest",
+                    str(build_manifest),
+                    "--image",
+                    str(img_gz),
+                    "--output-dir",
+                    str(ota_dir),
+                ],
+                check=True,
+            )
+            latest = (ota_dir / "version.latest.v2").read_text(encoding="utf-8")
+            index = (ota_dir / "version.index.v2").read_text(encoding="utf-8")
+            self.assertIn(img_gz.name, latest)
+            self.assertIn("SHA256: ", latest)
+            self.assertEqual(index.strip(), "25.12.7-2026122518")
+
+    def test_mkpatch_formats_unified_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "sample.txt"
+            src.write_text("line1\nline2\n", encoding="utf-8")
+            patch = mkpatch.render_new_file_patch(src, "dir/sample.txt")
+            self.assertIn("--- /dev/null\n+++ b/dir/sample.txt\n@@ -0,0 +1,2 @@\n+line1\n+line2\n", patch)
+
+
+if __name__ == "__main__":
+    unittest.main()

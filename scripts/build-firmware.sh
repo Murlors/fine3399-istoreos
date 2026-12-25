@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$(id -u)" -eq 0 ]; then
+	echo "Refusing to build as root." >&2
+	exit 2
+fi
+
+REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+LOCK_FILE="$REPO_DIR/upstream.lock.json"
+WORKDIR="$REPO_DIR/build/istoreos"
+DIST_DIR="$REPO_DIR/dist"
+JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+USE_CCACHE=0
+TOOLCHAIN_ONLY=0
+SKIP_TOOLCHAIN=0
+BOARD_ONLY=0
+SKIP_FAST_FAIL=0
+BUILD_DATE=$(date -u +%Y%m%d%H)
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--lock) LOCK_FILE="$2"; shift 2 ;;
+		--workdir) WORKDIR="$2"; shift 2 ;;
+		--dist) DIST_DIR="$2"; shift 2 ;;
+		--jobs) JOBS="$2"; shift 2 ;;
+		--ccache) USE_CCACHE=1; shift ;;
+		--toolchain-only) TOOLCHAIN_ONLY=1; shift ;;
+		--skip-toolchain) SKIP_TOOLCHAIN=1; shift ;;
+		--board-only) BOARD_ONLY=1; shift ;;
+		--skip-fast-fail) SKIP_FAST_FAIL=1; shift ;;
+		--build-date) BUILD_DATE="$2"; shift 2 ;;
+		*) echo "Unknown argument: $1" >&2; exit 2 ;;
+	esac
+done
+
+[ -d "$WORKDIR" ] || { echo "Missing prepared workdir: $WORKDIR" >&2; exit 2; }
+[ -f "$LOCK_FILE" ] || { echo "Missing lock file: $LOCK_FILE" >&2; exit 2; }
+
+OPENWRT_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["openwrt_version"])' "$LOCK_FILE")
+ISTOREOS_COMMIT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["istoreos"]["commit"])' "$LOCK_FILE")
+ANCHOR_RELEASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["release"])' "$LOCK_FILE")
+
+cd "$WORKDIR"
+
+# Print the tail of the latest OpenWrt BUILD_LOG error files before retrying.
+dump_recent_errors() {
+	if [ -d logs ]; then
+		echo "==> Recent BUILD_LOG error summaries:" >&2
+		find logs -name 'error.txt' -exec head -n 40 {} + >&2 || true
+		local newest
+		newest=$(find logs -type f -name '*.txt' ! -name 'error.txt' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 3 | awk '{print $2}' || true)
+		for f in $newest; do
+			echo "--- tail -n 40 $f ---" >&2
+			tail -n 40 "$f" >&2 || true
+		done
+	fi
+}
+
+run_make() {
+	local label="$1"
+	shift
+	echo "==> $label (-j$JOBS)"
+	if ! make "$@" -j"$JOBS" BUILD_LOG=1; then
+		echo "==> $label failed in parallel; dumping logs and retrying -j1 V=s" >&2
+		dump_recent_errors
+		make "$@" -j1 V=s BUILD_LOG=1
+	fi
+}
+
+echo "==> Ensuring local fine3399 feed is installed"
+./scripts/feeds update fine3399
+./scripts/feeds install -a -p fine3399
+
+echo "==> Expanding configs/fine3399.diffconfig"
+cp "$REPO_DIR/configs/fine3399.diffconfig" .config
+if [ "$USE_CCACHE" -eq 1 ]; then
+	echo "CONFIG_CCACHE=y" >> .config
+fi
+make defconfig
+
+echo "==> Checking core board config invariants"
+for sym in \
+	"CONFIG_TARGET_rockchip_armv8_DEVICE_rumu3f_fine3399=y" \
+	"CONFIG_TARGET_ROOTFS_SQUASHFS=y" \
+	"CONFIG_PACKAGE_kmod-fine3399-st7735s=y" \
+	"CONFIG_PACKAGE_fine3399-lcd=y"; do
+	grep -Fxq "$sym" .config || { echo "Expected core symbol missing after defconfig: $sym" >&2; exit 1; }
+done
+
+if [ "$TOOLCHAIN_ONLY" -eq 1 ]; then
+	echo "==> Downloading and installing tools + toolchain (-j$JOBS)"
+	make tools/download toolchain/download -j8
+	run_make "Build and install host tools" tools/install
+	run_make "Build and install target toolchain" toolchain/install
+
+	# `make toolchain/install` runs the subdir install directly without
+	# going through top-level `$(toolchain/stamp-compile)`. Create the exact
+	# stamp file here so restored caches pass stamp verification cleanly.
+	for tc_dir in staging_dir/toolchain-*; do
+		[ -d "$tc_dir" ] || continue
+		mkdir -p "$tc_dir/stamp"
+		touch "$tc_dir/stamp/.toolchain_compile"
+	done
+	exit 0
+fi
+
+# Restore-aware toolchain bypass: verifies real binaries & stamps, ensures
+# build_dir/*/stamp skeletons exist, and refreshes stamp mtimes AFTER defconfig
+# so OpenWrt's timestamp.pl does not trigger a full toolchain rebuild.
+if [ "$SKIP_TOOLCHAIN" -eq 1 ]; then
+	tc_ready=1
+	ls staging_dir/host/stamp/.tools_compile_* >/dev/null 2>&1 || tc_ready=0
+	ls staging_dir/toolchain-*/stamp/.gcc_final_installed >/dev/null 2>&1 || tc_ready=0
+	[ -x staging_dir/host/bin/mkimage ] || tc_ready=0
+	ls staging_dir/toolchain-*/bin/*-gcc >/dev/null 2>&1 || tc_ready=0
+	if [ "$USE_CCACHE" -eq 1 ] && [ ! -x staging_dir/host/bin/ccache ]; then
+		tc_ready=0
+	fi
+
+	if [ "$tc_ready" -eq 1 ]; then
+		echo "==> Restored toolchain cache verified; preparing build_dir skeletons and stamps"
+		mkdir -p build_dir/host/stamp
+		for tdir in staging_dir/target-*; do
+			[ -d "$tdir" ] || continue
+			mkdir -p "build_dir/$(basename "$tdir")/stamp"
+			touch "$tdir/.prepared"
+		done
+		touch staging_dir/host/.prepared
+		for tc_dir in staging_dir/toolchain-*; do
+			[ -d "$tc_dir" ] || continue
+			mkdir -p "$tc_dir/stamp"
+			touch "$tc_dir/stamp/.toolchain_compile"
+			[ -f "$tc_dir/info.mk" ] && touch "$tc_dir/info.mk"
+		done
+		find staging_dir/host/stamp staging_dir/toolchain-*/stamp -type f -exec touch {} +
+
+		# Keep $(BUILD_DIR)/.prepared intact while skipping tools/toolchain stamp re-checks.
+		sed -i.bak \
+			-e 's|^$(target/stamp-compile):.*|$(target/stamp-compile): $(BUILD_DIR)/.prepared|' \
+			-e 's|^prepare: .config.*|prepare: .config|' \
+			Makefile
+		rm -f Makefile.bak
+	else
+		echo "==> Toolchain cache incomplete; falling back to full tools + toolchain compile"
+	fi
+fi
+
+# Download sources up front:
+# - Full mode downloads everything and marks .dl-complete so CI can persist dl/
+#   even if a later compilation step fails.
+# - Board-only mode only prefetches kernel + TF-A + U-Boot to keep iteration fast.
+if [ "$BOARD_ONLY" -eq 1 ]; then
+	echo "==> Prefetching board sources (kernel, TF-A, U-Boot)"
+	make target/linux/download \
+		package/boot/arm-trusted-firmware-rockchip/download \
+		package/boot/uboot-rockchip/download -j4
+else
+	echo "==> Downloading all selected package sources"
+	make download -j8
+	find dl -size -1024c -exec ls -l {} \;
+	touch "$WORKDIR/.dl-complete"
+fi
+
+# Fast-fail Fine3399 board stage: compile kernel+DTS, TF-A+U-Boot, and our
+# three local hardware packages FIRST so board regressions fail in minutes
+# instead of after building Docker/Samba/LuCI.
+if [ "$BOARD_ONLY" -eq 1 ] || [ "$SKIP_FAST_FAIL" -eq 0 ]; then
+	run_make "Board stage 1/3: Linux 6.12 kernel, DTS, and rockchip kmods" \
+		target/linux/compile
+	run_make "Board stage 2/3: RK3399 TF-A and U-Boot 2025.10" \
+		package/boot/arm-trusted-firmware-rockchip/compile \
+		package/boot/uboot-rockchip/compile
+	run_make "Board stage 3/3: Fine3399 LCD driver, daemon, and Wi-Fi NVRAM" \
+		package/feeds/fine3399/fine3399-st7735s/compile \
+		package/feeds/fine3399/fine3399-lcd/compile \
+		package/feeds/fine3399/fine3399-wifi-nvram/compile
+fi
+
+if [ "$BOARD_ONLY" -eq 1 ]; then
+	BOARD_OUT="$DIST_DIR/board-check"
+	rm -rf "$BOARD_OUT"
+	mkdir -p "$BOARD_OUT"
+
+	DTB=$(find "$WORKDIR/build_dir" -maxdepth 4 -name 'rk3399-fine3399.dtb' -o -name 'image-rk3399-fine3399.dtb' | head -n 1 || true)
+	UBOOT_BIN=$(find "$WORKDIR/staging_dir" -maxdepth 4 -name 'fine3399-rk3399-u-boot-rockchip.bin' | head -n 1 || true)
+	LCD_KO=$(find "$WORKDIR/build_dir" -maxdepth 5 -name 'fb_fine3399_st7735s.ko' | head -n 1 || true)
+	LCD_BIN=$(find "$WORKDIR/build_dir" -maxdepth 5 -path '*/fine3399-lcd-*/fine3399-lcd' -type f | head -n 1 || true)
+
+	[ -s "$UBOOT_BIN" ] || { echo "Board-only check missing U-Boot binary: fine3399-rk3399-u-boot-rockchip.bin" >&2; exit 1; }
+	[ -s "$LCD_KO" ] || { echo "Board-only check missing ST7735S kmod: fb_fine3399_st7735s.ko" >&2; exit 1; }
+	[ -s "$LCD_BIN" ] || { echo "Board-only check missing fine3399-lcd binary" >&2; exit 1; }
+
+	cp "$UBOOT_BIN" "$BOARD_OUT/"
+	cp "$LCD_KO" "$BOARD_OUT/"
+	cp "$LCD_BIN" "$BOARD_OUT/"
+	[ -n "$DTB" ] && [ -s "$DTB" ] && cp "$DTB" "$BOARD_OUT/rk3399-fine3399.dtb"
+	ls -lh "$BOARD_OUT"
+	echo "==> Board-only verification complete: $BOARD_OUT"
+	exit 0
+fi
+
+run_make "Full firmware build" world
+
+OUT_DIR="$WORKDIR/bin/targets/rockchip/armv8"
+IMG=$(find "$OUT_DIR" -maxdepth 1 -name '*rumu3f_fine3399-squashfs-sysupgrade.img.gz' | head -n 1)
+MANIFEST=$(find "$OUT_DIR" -maxdepth 1 -name '*.manifest' | head -n 1)
+DTB=$(find "$WORKDIR/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8" -maxdepth 2 -name 'image-rk3399-fine3399.dtb' | head -n 1 || true)
+
+[ -s "$IMG" ] || { echo "Expected Fine3399 sysupgrade image not found in $OUT_DIR" >&2; exit 1; }
+[ -s "$MANIFEST" ] || { echo "Expected package manifest not found in $OUT_DIR" >&2; exit 1; }
+
+RELEASE_NAME="istoreos-${OPENWRT_VERSION}-${BUILD_DATE}-fine3399-squashfs-sysupgrade.img.gz"
+rm -rf "$DIST_DIR"
+mkdir -p "$DIST_DIR"
+cp "$IMG" "$DIST_DIR/$RELEASE_NAME"
+cp "$MANIFEST" "$DIST_DIR/packages.manifest"
+if [ -n "$DTB" ] && [ -s "$DTB" ]; then
+	cp "$DTB" "$DIST_DIR/rk3399-fine3399.dtb"
+fi
+
+IMG_SHA256=$(sha256sum "$DIST_DIR/$RELEASE_NAME" | awk '{print $1}')
+IMG_MD5=$(md5sum "$DIST_DIR/$RELEASE_NAME" | awk '{print $1}')
+IMG_SIZE=$(wc -c < "$DIST_DIR/$RELEASE_NAME" | tr -d ' ')
+
+python3 - "$DIST_DIR/build-manifest.json" "$RELEASE_NAME" "$OPENWRT_VERSION" "$BUILD_DATE" "$ANCHOR_RELEASE" "$ISTOREOS_COMMIT" "$IMG_SHA256" "$IMG_MD5" "$IMG_SIZE" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+out, filename, ow_ver, build_date, anchor_rel, commit, sha256, md5, size = sys.argv[1:]
+payload = {
+    "schema": 1,
+    "board": "rumu3f_fine3399",
+    "target": "rockchip/armv8",
+    "version": f"{ow_ver}-{build_date}",
+    "openwrt_version": ow_ver,
+    "anchor_release": anchor_rel,
+    "istoreos_commit": commit,
+    "image": {
+        "filename": filename,
+        "sha256": sha256,
+        "md5": md5,
+        "size": int(size),
+    },
+}
+Path(out).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+PY
+
+(
+	cd "$DIST_DIR"
+	sha256sum "$RELEASE_NAME" packages.manifest build-manifest.json > SHA256SUMS
+)
+
+echo "==> Build complete: $DIST_DIR/$RELEASE_NAME"

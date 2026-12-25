@@ -1,0 +1,25 @@
+name: CI Test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run shell syntax checks
+        run: |
+          bash -n scripts/*.sh
+          sh -n files/etc/board.d/* files/etc/uci-defaults/* files/lib/preinit/*
+          sh -n packages/fine3399-lcd/files/etc/init.d/lcd_display
+          sh -n packages/fine3399-wifi-nvram/files/etc/init.d/fine3399-wifi
+      - name: Run Python unit and contract tests
+        run: make test

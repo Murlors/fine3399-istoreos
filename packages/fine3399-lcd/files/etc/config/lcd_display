@@ -1,0 +1,8 @@
+config display 'main'
+	option enabled '1'
+	option theme_dir '/etc/fine3399-lcd'
+	option page_seconds '8'
+	option service_seconds '5'
+	option startup_seconds '6'
+	option transition_seconds '0.6'
+	option animation_every '3'

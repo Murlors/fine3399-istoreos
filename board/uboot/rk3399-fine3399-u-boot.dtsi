@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Fine3399 (SW799 RK3399 4GB LPDDR4) U-Boot extensions.
+ *
+ * LPDDR4 PHY/IO rail on Fine3399 requires 0.95 V; RK808 defaults to 0.9 V,
+ * which causes TPL DRAM init to hang if vdd_center is not raised here.
+ */
+
+#include "rk3399-u-boot.dtsi"
+#include "rk3399-sdram-lpddr4-100.dtsi"
+
+/ {
+	chosen {
+		u-boot,spl-boot-order = "same-as-spl", &sdhci, &sdmmc;
+	};
+};
+
+&vdd_log {
+	regulator-init-microvolt = <950000>;
+};
+
+&vdd_center {
+	regulator-min-microvolt = <950000>;
+	regulator-max-microvolt = <950000>;
+};

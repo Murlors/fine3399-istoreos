@@ -1,0 +1,47 @@
+# Expand iStoreOS p3 overlay partition to fill remaining boot disk space on
+# first boot (before 80_mount_root formats the RESET000 marker as ext4).
+#
+# Safety guards:
+# - Only runs before pivot_root (/rom/note exists).
+# - Only runs when p3 begins with iStoreOS's unformatted RESET marker.
+# - Only runs when no p4 partition exists after p3.
+
+expand_fine3399_overlay() {
+	export PATH="/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+	[ -e /rom/note ] || return 0
+	[ -f /lib/functions/istoreos-boot.sh ] || return 0
+	command -v parted >/dev/null 2>&1 || return 0
+	command -v partx >/dev/null 2>&1 || return 0
+
+	. /lib/functions/istoreos-boot.sh
+
+	local bootdisk part3 part4 overlay_dev
+	bootdisk=$(_getbootdisk 2>/dev/null) || return 0
+	[ -n "$bootdisk" ] && [ -b "/dev/$bootdisk" ] || return 0
+
+	part3=$(_getpartofdisk "$bootdisk" 3 2>/dev/null) || return 0
+	part4=$(_getpartofdisk "$bootdisk" 4 2>/dev/null) || part4=""
+	overlay_dev="/dev/$part3"
+
+	[ -b "$overlay_dev" ] || return 0
+	[ -n "$part4" ] && [ -b "/dev/$part4" ] && return 0
+
+	# Only expand fresh / factory-reset overlay marked with RESET000.
+	dd if="$overlay_dev" bs=5 count=1 2>/dev/null | grep -qF RESET || return 0
+
+	local disk_sectors p3_start p3_size p3_end
+	disk_sectors=$(cat "/sys/block/$bootdisk/size" 2>/dev/null) || return 0
+	p3_start=$(cat "/sys/block/$bootdisk/$part3/start" 2>/dev/null) || return 0
+	p3_size=$(cat "/sys/block/$bootdisk/$part3/size" 2>/dev/null) || return 0
+	p3_end=$((p3_start + p3_size))
+
+	# Skip if less than 1 MiB (2048 sectors) remains unallocated.
+	[ $((disk_sectors - p3_end)) -gt 2048 ] || return 0
+
+	echo "<1>fine3399-preinit: expanding $overlay_dev to fill /dev/$bootdisk" >/dev/kmsg
+	parted -s -f "/dev/$bootdisk" resizepart 3 100% >/dev/kmsg 2>&1 || return 0
+	partx -u "/dev/$bootdisk" >/dev/kmsg 2>&1 || true
+	sync
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main expand_fine3399_overlay

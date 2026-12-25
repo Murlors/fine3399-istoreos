@@ -1,0 +1,65 @@
+name: Check Upstream iStoreOS Release
+
+on:
+  schedule:
+    # Every Monday at 02:00 UTC (10:00 CST)
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: check-upstream
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check KoolCenter r4s anchor for new 25.12 release
+        id: check
+        run: |
+          python3 tools/check_upstream.py \
+            --lock upstream.lock.json \
+            --update \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Open or update PR when upstream changed
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE: ${{ steps.check.outputs.release }}
+          OPENWRT_VERSION: ${{ steps.check.outputs.openwrt_version }}
+          COMMIT: ${{ steps.check.outputs.commit }}
+        run: |
+          branch="chore/upstream-${RELEASE}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add upstream.lock.json
+          git commit -m "chore(upstream): bump iStoreOS anchor to ${RELEASE}"
+          git push --force-with-lease origin "$branch"
+
+          if gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
+            echo "PR already open for $branch"
+          else
+            gh pr create \
+              --base main \
+              --head "$branch" \
+              --title "chore(upstream): bump iStoreOS to ${RELEASE} (OpenWrt ${OPENWRT_VERSION})" \
+              --body "$(cat <<EOF
+          Detected a new official KoolCenter RK3399 (\`r4s\`) release on \`istoreos-25.12\`:
+
+          - **Release**: \`${RELEASE}\`
+          - **OpenWrt base**: \`${OPENWRT_VERSION}\`
+          - **iStoreOS commit**: \`${COMMIT}\`
+
+          Review the upstream changes, merge this PR, then run **Build Fine3399 iStoreOS** or push a \`v*\` tag to publish the firmware and update OTA metadata.
+          EOF
+          )"
+          fi
