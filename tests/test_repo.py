@@ -31,11 +31,38 @@ class RepoContractTests(unittest.TestCase):
         uboot_dtsi = (REPO_ROOT / "board/uboot/rk3399-fine3399-u-boot.dtsi").read_text(encoding="utf-8")
         uboot_defconfig = (REPO_ROOT / "board/uboot/fine3399-rk3399_defconfig").read_text(encoding="utf-8")
         kcfg = (REPO_ROOT / "board/kernel/config-6.12.append").read_text(encoding="utf-8")
+        device_mk = (REPO_ROOT / "board/device.mk").read_text(encoding="utf-8")
+        diffcfg = (REPO_ROOT / "configs/fine3399.diffconfig").read_text(encoding="utf-8")
+        wifi_mk = (REPO_ROOT / "packages/fine3399-wifi-nvram/Makefile").read_text(encoding="utf-8")
+        st7735_c = (REPO_ROOT / "packages/fine3399-st7735s/src/fb_fine3399_st7735s.c").read_text(encoding="utf-8")
+        lcd_init = (REPO_ROOT / "packages/fine3399-lcd/files/etc/init.d/lcd_display").read_text(encoding="utf-8")
+        lcd_c = (REPO_ROOT / "packages/fine3399-lcd/src/fine3399-lcd.c").read_text(encoding="utf-8")
 
-        # Kernel DTS must include upstream rk3399, keep router firewall mode, and declare LCD.
+        # Kernel DTS must include upstream rk3399, keep router firewall mode, declare LCD,
+        # and align RK3399 PCIe max-link-speed with Linux 6.12's 2.5 GT/s erratum clamp.
         self.assertIn("#include <rockchip/rk3399.dtsi>", kernel_dts)
         self.assertIn('default-firewall = "router";', kernel_dts)
         self.assertIn('compatible = "fine3399,st7735s";', kernel_dts)
+        self.assertIn("max-link-speed = <1>;", kernel_dts)
+        self.assertNotIn("max-link-speed = <2>;", kernel_dts)
+
+        # Avoid duplicate 'gpio-keys' driver conflict with upstream kmod-gpio-button-hotplug.
+        self.assertNotIn("kmod-input-gpio-keys", device_mk)
+
+        # VERSIONOPT / VERSION_REPO require IMAGEOPT=y to survive defconfig.
+        self.assertIn("CONFIG_IMAGEOPT=y", diffcfg)
+        self.assertIn("CONFIG_VERSIONOPT=y", diffcfg)
+        self.assertIn('CONFIG_VERSION_REPO="https://mirrors.cernet.edu.cn/openwrt/releases/%V"', diffcfg)
+
+        # Board-specific Wi-Fi firmware .bin symlink avoids 15s sysfs fallback stall on boot.
+        self.assertIn("brcmfmac43362-sdio.rockchip,fine3399.bin", wifi_mk)
+
+        # LCD driver registers spi_device_id; init detaches fbcon; rate calc guards counter reset.
+        self.assertIn('FBTFT_REGISTER_SPI_DRIVER(DRVNAME, "fine3399", "st7735s", &display);', st7735_c)
+        self.assertIn("cursor_blink", lcd_init)
+        self.assertIn("frame buffer device", lcd_init)
+        self.assertIn("rx >= old_rx", lcd_c)
+        self.assertIn("tx >= old_tx", lcd_c)
 
         # U-Boot must keep 0.95 V LPDDR4 rail override and avoid removed 2025.10 symbols.
         self.assertIn('#include "rk3399.dtsi"', uboot_dts)
@@ -53,9 +80,14 @@ class RepoContractTests(unittest.TestCase):
             (workdir / "target/linux/rockchip/image").mkdir(parents=True)
             (workdir / "target/linux/rockchip/armv8/base-files/lib/upgrade").mkdir(parents=True)
             (workdir / "package/boot/uboot-rockchip/patches").mkdir(parents=True)
+            (workdir / "tmp/info").mkdir(parents=True)
 
+            # Seed stale device/U-Boot definitions and stale packageinfo cache to verify
+            # apply.sh replaces old blocks on reused workdirs and invalidates kernel scan cache.
             (workdir / "target/linux/rockchip/image/armv8.mk").write_text(
-                "define Device/rk3399\n  SOC := rk3399\nendef\n",
+                "define Device/rk3399\n  SOC := rk3399\nendef\n\n"
+                "define Device/rumu3f_fine3399\n  DEVICE_PACKAGES := stale-pkg\nendef\n"
+                "TARGET_DEVICES += rumu3f_fine3399\n",
                 encoding="utf-8",
             )
             (workdir / "target/linux/rockchip/modules.mk").write_text(
@@ -69,9 +101,15 @@ class RepoContractTests(unittest.TestCase):
             (workdir / "package/boot/uboot-rockchip/Makefile").write_text(
                 "define U-Boot/rk3399/Default\n  BUILD_SUBTARGET:=armv8\nendef\n\n"
                 "define U-Boot/easepi-rk3528\n  DEFAULT:=y\nendef\n\n"
+                "define U-Boot/fine3399-rk3399\n  NAME:=Stale Fine3399\nendef\n\n"
                 "UBOOT_TARGETS := \\\n  nanopi-r4s-rk3399\n",
                 encoding="utf-8",
             )
+            (workdir / "tmp/info/.packageinfo-kernel_linux").write_text(
+                "Kernel-Config: CONFIG_ROCKCHIP_VOP=n\n",
+                encoding="utf-8",
+            )
+            (workdir / "tmp/.packageinfo").write_text("stale\n", encoding="utf-8")
             (workdir / "target/linux/rockchip/armv8/base-files/lib/upgrade/ota.sh").write_text(
                 "export_ota_url() {\n\tcase \"$board\" in\n\t*)\n\t\treturn 1\n\t\t;;\n\tesac\n}\n",
                 encoding="utf-8",
@@ -93,16 +131,21 @@ class RepoContractTests(unittest.TestCase):
 
             armv8_mk = (workdir / "target/linux/rockchip/image/armv8.mk").read_text(encoding="utf-8")
             self.assertEqual(armv8_mk.count("define Device/rumu3f_fine3399"), 1)
+            self.assertNotIn("stale-pkg", armv8_mk)
+            self.assertIn("kmod-drm-rockchip", armv8_mk)
 
             modules_mk = (workdir / "target/linux/rockchip/modules.mk").read_text(encoding="utf-8")
             self.assertIn("CONFIG_ROCKCHIP_VOP=y", modules_mk)
             self.assertNotIn("CONFIG_ROCKCHIP_VOP=n", modules_mk)
+            self.assertFalse((workdir / "tmp/info/.packageinfo-kernel_linux").exists())
+            self.assertFalse((workdir / "tmp/.packageinfo").exists())
 
             cfg = (workdir / "target/linux/rockchip/armv8/config-6.12").read_text(encoding="utf-8")
             self.assertEqual(cfg.count("CONFIG_STAGING=y"), 1)
 
             uboot_mk = (workdir / "package/boot/uboot-rockchip/Makefile").read_text(encoding="utf-8")
             self.assertEqual(uboot_mk.count("define U-Boot/fine3399-rk3399"), 1)
+            self.assertNotIn("Stale Fine3399", uboot_mk)
             self.assertEqual(uboot_mk.count("  fine3399-rk3399 \\"), 1)
             self.assertNotIn("DEFAULT:=y", uboot_mk)
 

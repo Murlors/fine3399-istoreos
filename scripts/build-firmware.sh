@@ -55,8 +55,16 @@ fi
 OPENWRT_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["openwrt_version"])' "$LOCK_FILE")
 ISTOREOS_COMMIT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["istoreos"]["commit"])' "$LOCK_FILE")
 ANCHOR_RELEASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["release"])' "$LOCK_FILE")
+SHORT_COMMIT="${ISTOREOS_COMMIT:0:7}"
 
 cd "$WORKDIR"
+
+# Stamp OpenWrt's top-level `version` file so scripts/getver.sh sets
+# DISTRIB_REVISION="${BUILD_DATE}-${SHORT_COMMIT}", matching iStoreOS OTA
+# version.latest.v2 / version.index.v2 comparisons in /bin/ota.
+if [ "$TOOLCHAIN_ONLY" -eq 0 ]; then
+	printf '%s-%s\n' "$BUILD_DATE" "$SHORT_COMMIT" > "$WORKDIR/version"
+fi
 
 # Print the tail of the latest OpenWrt BUILD_LOG error files before retrying.
 dump_recent_errors() {
@@ -115,6 +123,9 @@ missing_syms=()
 for sym in \
 	"CONFIG_TARGET_rockchip_armv8_DEVICE_rumu3f_fine3399=y" \
 	"CONFIG_TARGET_ROOTFS_SQUASHFS=y" \
+	"CONFIG_IMAGEOPT=y" \
+	"CONFIG_VERSIONOPT=y" \
+	'CONFIG_VERSION_REPO="https://mirrors.cernet.edu.cn/openwrt/releases/%V"' \
 	"CONFIG_PACKAGE_kmod-fine3399-st7735s=y" \
 	"CONFIG_PACKAGE_fine3399-lcd=y" \
 	"CONFIG_PACKAGE_luci-app-store=y" \
@@ -273,6 +284,22 @@ fi
 if [ "$BOARD_ONLY" -eq 1 ] || [ "$SKIP_FAST_FAIL" -eq 0 ]; then
 	run_make "Board stage 1/3: Linux 6.12 kernel, DTS, and rockchip kmods" \
 		target/linux/compile
+
+	# Verify RK3399 VOP1 actually made it into the kernel config and rockchipdrm.ko
+	# (guards against stale tmp/info/.packageinfo-kernel_linux dropping CONFIG_ROCKCHIP_VOP=y).
+	LINUX_CFG=$(find "$WORKDIR/build_dir" -maxdepth 4 -path '*/linux-rockchip_armv8/linux-*/.config' | head -n 1 || true)
+	DRM_KO=$(find "$WORKDIR/build_dir" -maxdepth 9 -path '*/linux-rockchip_armv8/linux-*/drivers/gpu/drm/rockchip/rockchipdrm.ko' | head -n 1 || true)
+	[ -f "$LINUX_CFG" ] || { echo "Compiled Linux .config not found under $WORKDIR/build_dir" >&2; exit 1; }
+	[ -f "$DRM_KO" ] || { echo "Compiled rockchipdrm.ko not found under $WORKDIR/build_dir" >&2; exit 1; }
+	if ! grep -Fxq 'CONFIG_ROCKCHIP_VOP=y' "$LINUX_CFG"; then
+		echo "CONFIG_ROCKCHIP_VOP=y missing from compiled kernel config: $LINUX_CFG" >&2
+		exit 1
+	fi
+	if ! strings "$DRM_KO" | grep -Fq 'vop_platform_driver'; then
+		echo "RK3399 vop_platform_driver missing from compiled rockchipdrm.ko: $DRM_KO" >&2
+		exit 1
+	fi
+
 	run_make "Board stage 2/3: RK3399 TF-A and U-Boot 2025.10" \
 		package/boot/arm-trusted-firmware-rockchip/compile \
 		package/boot/uboot-rockchip/compile

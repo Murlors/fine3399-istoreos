@@ -45,9 +45,30 @@ if "CONFIG_ROCKCHIP_VOP=y" not in text:
 PY
 
 echo "==> Registering Fine3399 device in target/linux/rockchip/image/armv8.mk"
-if ! grep -q '^define Device/rumu3f_fine3399$' "$WORKDIR/target/linux/rockchip/image/armv8.mk"; then
-	cat "$REPO_DIR/board/device.mk" >> "$WORKDIR/target/linux/rockchip/image/armv8.mk"
-fi
+python3 - "$WORKDIR/target/linux/rockchip/image/armv8.mk" "$REPO_DIR/board/device.mk" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+mk_path = Path(sys.argv[1])
+device_block = Path(sys.argv[2]).read_text(encoding="utf-8").strip("\n")
+text = mk_path.read_text(encoding="utf-8")
+
+# Replace any previously injected Fine3399 device stanza so reusing a workdir
+# picks up edits to board/device.mk cleanly.
+existing = re.compile(
+    r"\n*define Device/rumu3f_fine3399\n.*?^endef\n(?:TARGET_DEVICES \+= rumu3f_fine3399\n?)?",
+    re.MULTILINE | re.DOTALL,
+)
+if existing.search(text):
+    text = existing.sub("\n\n" + device_block + "\n", text, count=1)
+else:
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += "\n" + device_block + "\n"
+
+mk_path.write_text(text, encoding="utf-8")
+PY
 
 echo "==> Installing Linux 6.12 DTS into target/linux/rockchip/dts/rk3399/"
 mkdir -p "$WORKDIR/target/linux/rockchip/dts/rk3399"
@@ -107,7 +128,13 @@ if marker not in text:
 # Disable those defaults in this Fine3399-only tree so only fine3399-rk3399 builds.
 text = re.sub(r"^[ \t]+DEFAULT:=y\n", "", text, flags=re.MULTILINE)
 
-if "define U-Boot/fine3399-rk3399" not in text:
+existing_uboot = re.compile(
+    r"define U-Boot/fine3399-rk3399\n.*?^endef",
+    re.MULTILINE | re.DOTALL,
+)
+if existing_uboot.search(text):
+    text = existing_uboot.sub(uboot_block, text, count=1)
+else:
     text = text.replace(marker, uboot_block + "\n\n" + marker, 1)
 
 if "  fine3399-rk3399 \\" not in text:
@@ -159,5 +186,15 @@ echo "==> Syncing runtime overlay files into $WORKDIR/files"
 mkdir -p "$WORKDIR/files"
 cp -a "$REPO_DIR/files/." "$WORKDIR/files/"
 chmod 755 "$WORKDIR/files/etc/board.d/"* "$WORKDIR/files/etc/uci-defaults/"* 2>/dev/null || true
+
+# OpenWrt's include/scan.mk does not track target/linux/<board>/modules.mk via
+# $(SUBTARGET_MODULES), so running `feeds install` before apply.sh leaves a stale
+# tmp/info/.packageinfo-kernel_linux with CONFIG_ROCKCHIP_VOP=n. Drop cached
+# kernel/target metadata so defconfig always rescans the patched definitions.
+rm -f \
+	"$WORKDIR/tmp/info/.packageinfo-kernel_linux" \
+	"$WORKDIR/tmp/.packageinfo" \
+	"$WORKDIR/tmp/.targetinfo" \
+	"$WORKDIR/tmp/info/.targetinfo-"* 2>/dev/null || true
 
 echo "==> Fine3399 native support applied cleanly to $WORKDIR"

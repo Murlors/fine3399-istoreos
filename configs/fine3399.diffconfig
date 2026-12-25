@@ -9,6 +9,8 @@ CONFIG_TARGET_ROOTFS_SQUASHFS=y
 # CONFIG_TARGET_ROOTFS_EXT4FS is not set
 
 # Official iStoreOS branding and domestic CERNET mirror (auto-routes to USTC/TUNA/NJU)
+# VERSIONOPT depends on IMAGEOPT in package/base-files/image-config.in.
+CONFIG_IMAGEOPT=y
 CONFIG_VERSIONOPT=y
 CONFIG_VERSION_DIST="iStoreOS"
 CONFIG_VERSION_REPO="https://mirrors.cernet.edu.cn/openwrt/releases/%V"
