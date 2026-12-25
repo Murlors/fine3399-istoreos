@@ -47,10 +47,15 @@ tests/                      # 本地契约与幂等注入测试
 ### 1. GitHub Actions（推荐）
 - 推送或 PR 自动运行 `CI Test`（shell 语法 + 单元测试）。
 - 每周一 `Check Upstream iStoreOS Release` 自动检查 KoolCenter 官方 `r4s` 25.12 锚点，有新正式版时自动创建更新 `upstream.lock.json` 的 PR。
-- 手动触发 **Build Fine3399 iStoreOS**（或推送 `v*` 标签）执行构建，内置三层缓存与快速排障机制：
-  - **永久 Toolchain 缓存**：`tools/install` + `toolchain/install` 完成后立即上传完整 `staging_dir` 至 `toolchain-cache` Release，不受 7 天缓存淘汰影响；即便后续固件编译失败，工具链也已落盘，重跑无需再耗 30 分钟。
-  - **拆分 `dl/` 与 `.ccache` 缓存（失败也保存）**：`make download` 完成后即标记可缓存，`ccache` 限容 2 GiB 并开启压缩，两者在编译失败时同样自动保存。
-  - **快失败板级校验 + `board-only` 模式**：默认先编内核/DTS、TF-A/U-Boot 与 Fine3399 三个硬件包（约 6–10 分钟即可暴露板级错误），也可手动选 `build_scope: board-only` 快速迭代；编译失败自动附带 `BUILD_LOG=1` 日志包（`failure-logs-*`）。
+- 手动触发 **Build Fine3399 iStoreOS**（或推送 `v*` 标签）执行构建，内置多层缓存与极速迭代模式：
+  - **永久 Release 缓存**：`toolchain-cache`（完整工具链 `staging_dir`）与 `imagebuilder-cache`（独立离线 ImageBuilder）持久化在 GitHub Release，不受 7 天淘汰影响。
+  - **分层 Actions 缓存**：`feeds/`、`dl/`、`staging_dir/hostpkg`（含 Go/Python3/gettext/Samba4 宿主机工具）、`.ccache` 与 `.gocache` 全部独立缓存，`dl/`、`.ccache`、`.gocache` 编译失败时同样保存；并且 `apply.sh` 仅编译 Fine3399 单个 U-Boot 目标（跳过上游 5 块无关开发板）。
+  - **四种构建粒度（`build_scope`）**：
+    - `full`（默认）：源码全量构建（带快失败板级前置阶段）并同步刷新 `imagebuilder-cache`；
+    - `imagebuilder`（~2–3 分钟）：复用已缓存的独立 ImageBuilder，仅改 `files/` 脚本/默认配置或增删用户态包时极速重新打包；
+    - `board-only`（~8 分钟）：仅编译内核/DTS、TF-A/U-Boot 与 Fine3399 三个硬件包；
+    - `defconfig-only`（~2 分钟）：仅校验 `defconfig` 核心选包依赖树。
+  - **自动排障日志**：全程启用 `BUILD_LOG=1`，失败自动上传 `failure-logs-*`（含 `logs/` 与 `.config`）。
 
 ### 2. 本地 Linux（Ubuntu 24.04 x86_64，非 root 用户）
 至少预留 60 GiB 磁盘与 8 GiB（推荐 16 GiB）内存：

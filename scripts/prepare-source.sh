@@ -40,7 +40,7 @@ if ! git -C "$WORKDIR" cat-file -e "${ISTOREOS_COMMIT}^{commit}" 2>/dev/null; th
 fi
 
 git -C "$WORKDIR" checkout --force "$ISTOREOS_COMMIT"
-git -C "$WORKDIR" clean -fdx -e dl -e staging_dir -e .ccache
+git -C "$WORKDIR" clean -fdx -e dl -e staging_dir -e .ccache -e .gocache -e feeds
 
 echo "==> Writing locked feeds.conf"
 python3 - "$LOCK_FILE" "$REPO_DIR/packages" "$WORKDIR/feeds.conf" <<'PY'

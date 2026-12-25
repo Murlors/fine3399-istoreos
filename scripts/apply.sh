@@ -90,6 +90,7 @@ python3 "$REPO_DIR/tools/mkpatch.py" \
 
 echo "==> Registering fine3399-rk3399 in package/boot/uboot-rockchip/Makefile"
 python3 - "$WORKDIR/package/boot/uboot-rockchip/Makefile" "$REPO_DIR/board/uboot.mk" <<'PY'
+import re
 import sys
 from pathlib import Path
 
@@ -100,6 +101,11 @@ text = mk_path.read_text(encoding="utf-8")
 marker = "UBOOT_TARGETS := \\\n"
 if marker not in text:
     raise SystemExit("UBOOT_TARGETS marker not found in uboot-rockchip/Makefile")
+
+# Upstream marks several unrelated Rockchip boards (RK3528/3568/3576/3588) as
+# DEFAULT:=y, which wastes ~3 minutes compiling 5 extra U-Boot images per build.
+# Disable those defaults in this Fine3399-only tree so only fine3399-rk3399 builds.
+text = re.sub(r"^[ \t]+DEFAULT:=y\n", "", text, flags=re.MULTILINE)
 
 if "define U-Boot/fine3399-rk3399" not in text:
     text = text.replace(marker, uboot_block + "\n\n" + marker, 1)

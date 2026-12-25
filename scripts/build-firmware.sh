@@ -17,6 +17,8 @@ SKIP_TOOLCHAIN=0
 BOARD_ONLY=0
 DEFCONFIG_ONLY=0
 SKIP_FAST_FAIL=0
+WITH_IMAGEBUILDER=0
+IB_OUT=""
 BUILD_DATE=$(date -u +%Y%m%d%H)
 
 while [ "$#" -gt 0 ]; do
@@ -31,6 +33,8 @@ while [ "$#" -gt 0 ]; do
 		--board-only) BOARD_ONLY=1; shift ;;
 		--defconfig-only) DEFCONFIG_ONLY=1; shift ;;
 		--skip-fast-fail) SKIP_FAST_FAIL=1; shift ;;
+		--with-imagebuilder) WITH_IMAGEBUILDER=1; shift ;;
+		--imagebuilder-out) IB_OUT="$2"; shift 2 ;;
 		--build-date) BUILD_DATE="$2"; shift 2 ;;
 		*) echo "Unknown argument: $1" >&2; exit 2 ;;
 	esac
@@ -44,6 +48,9 @@ done
 WORKDIR=$(CDPATH= cd -- "$WORKDIR" && pwd)
 LOCK_FILE=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$LOCK_FILE")
 DIST_DIR=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$DIST_DIR")
+if [ -n "$IB_OUT" ]; then
+	IB_OUT=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$IB_OUT")
+fi
 
 OPENWRT_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["openwrt_version"])' "$LOCK_FILE")
 ISTOREOS_COMMIT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["istoreos"]["commit"])' "$LOCK_FILE")
@@ -96,6 +103,9 @@ cp "$REPO_DIR/configs/fine3399.diffconfig" .config
 if [ "$USE_CCACHE" -eq 1 ]; then
 	# OpenWrt's CONFIG_CCACHE depends on CONFIG_DEVEL; without it defconfig strips CCACHE.
 	printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+fi
+if [ "$WITH_IMAGEBUILDER" -eq 1 ]; then
+	printf '\nCONFIG_IB=y\nCONFIG_IB_STANDALONE=y\n' >> .config
 fi
 make defconfig
 
@@ -192,6 +202,55 @@ if [ "$SKIP_TOOLCHAIN" -eq 1 ]; then
 	fi
 fi
 
+# Restore-aware hostpkg cache: if staging_dir/hostpkg was restored alongside its
+# saved build_dir/hostpkg stamp manifest, recreate the empty stamp files in
+# strict topological order (.prepared* < .configured < .built < stamp/.*_installed)
+# so OpenWrt skips recompiling all 33 host packages (golang, python3, gettext, samba4).
+if [ -s staging_dir/hostpkg/.hostpkg-stamps.list ] && \
+	ls staging_dir/hostpkg/stamp/.*_installed >/dev/null 2>&1; then
+	echo "==> Restored hostpkg cache detected; hydrating hostpkg stamps"
+	python3 - staging_dir/hostpkg/.hostpkg-stamps.list <<'PY'
+import os
+import sys
+import time
+from pathlib import Path
+
+stamp_list = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+groups: dict[str, list[Path]] = {"prepared": [], "configured": [], "built": []}
+for raw in stamp_list:
+    rel = raw.strip()
+    if not rel or not rel.startswith("build_dir/hostpkg/"):
+        continue
+    p = Path(rel)
+    name = p.name
+    if name.startswith(".prepared"):
+        groups["prepared"].append(p)
+    elif name == ".configured":
+        groups["configured"].append(p)
+    elif name == ".built":
+        groups["built"].append(p)
+
+base = time.time()
+for offset, key in ((0, "prepared"), (1, "configured"), (2, "built")):
+    ts = base + offset
+    for p in groups[key]:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+        os.utime(p, (ts, ts))
+
+installed_ts = base + 3
+stamp_dir = Path("staging_dir/hostpkg/stamp")
+if stamp_dir.is_dir():
+    for p in stamp_dir.iterdir():
+        if p.is_file():
+            os.utime(p, (installed_ts, installed_ts))
+print(
+    f"Hydrated hostpkg stamps: prepared={len(groups['prepared'])}, "
+    f"configured={len(groups['configured'])}, built={len(groups['built'])}"
+)
+PY
+fi
+
 # Download sources up front:
 # - Full mode downloads everything and marks .dl-complete so CI can persist dl/
 #   even if a later compilation step fails.
@@ -247,6 +306,14 @@ fi
 
 run_make "Full firmware build" world
 
+# Record hostpkg stamp paths inside staging_dir/hostpkg so CI can cache
+# staging_dir/hostpkg cleanly without archiving GBs of build_dir/hostpkg sources.
+if [ -d build_dir/hostpkg ] && [ -d staging_dir/hostpkg/stamp ]; then
+	find build_dir/hostpkg -maxdepth 2 -type f \
+		\( -name '.prepared*' -o -name '.configured' -o -name '.built' \) \
+		| sort > staging_dir/hostpkg/.hostpkg-stamps.list || true
+fi
+
 OUT_DIR="$WORKDIR/bin/targets/rockchip/armv8"
 IMG=$(find "$OUT_DIR" -maxdepth 1 -name '*rumu3f_fine3399-squashfs-sysupgrade.img.gz' | head -n 1)
 MANIFEST=$(find "$OUT_DIR" -maxdepth 1 -name '*.manifest' | head -n 1)
@@ -254,6 +321,17 @@ DTB=$(find "$WORKDIR/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8"
 
 [ -s "$IMG" ] || { echo "Expected Fine3399 sysupgrade image not found in $OUT_DIR" >&2; exit 1; }
 [ -s "$MANIFEST" ] || { echo "Expected package manifest not found in $OUT_DIR" >&2; exit 1; }
+
+if [ "$WITH_IMAGEBUILDER" -eq 1 ] && [ -n "$IB_OUT" ]; then
+	IB_TAR=$(find "$OUT_DIR" -maxdepth 1 -name '*-imagebuilder-*.tar.zst' | head -n 1 || true)
+	if [ -s "$IB_TAR" ]; then
+		mkdir -p "$(dirname "$IB_OUT")"
+		cp "$IB_TAR" "$IB_OUT"
+		echo "==> Exported standalone ImageBuilder: $IB_OUT"
+	else
+		echo "Warning: CONFIG_IB=y was set, but no *-imagebuilder-*.tar.zst was found in $OUT_DIR" >&2
+	fi
+fi
 
 RELEASE_NAME="istoreos-${OPENWRT_VERSION}-${BUILD_DATE}-fine3399-squashfs-sysupgrade.img.gz"
 rm -rf "$DIST_DIR"

@@ -68,6 +68,7 @@ class RepoContractTests(unittest.TestCase):
             )
             (workdir / "package/boot/uboot-rockchip/Makefile").write_text(
                 "define U-Boot/rk3399/Default\n  BUILD_SUBTARGET:=armv8\nendef\n\n"
+                "define U-Boot/easepi-rk3528\n  DEFAULT:=y\nendef\n\n"
                 "UBOOT_TARGETS := \\\n  nanopi-r4s-rk3399\n",
                 encoding="utf-8",
             )
@@ -103,6 +104,7 @@ class RepoContractTests(unittest.TestCase):
             uboot_mk = (workdir / "package/boot/uboot-rockchip/Makefile").read_text(encoding="utf-8")
             self.assertEqual(uboot_mk.count("define U-Boot/fine3399-rk3399"), 1)
             self.assertEqual(uboot_mk.count("  fine3399-rk3399 \\"), 1)
+            self.assertNotIn("DEFAULT:=y", uboot_mk)
 
             ota = (workdir / "target/linux/rockchip/armv8/base-files/lib/upgrade/ota.sh").read_text(encoding="utf-8")
             self.assertEqual(ota.count('export -n OTA_URL_BASE="https://example.invalid/ota"'), 1)

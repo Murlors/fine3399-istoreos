@@ -4,20 +4,30 @@ on:
   workflow_dispatch:
     inputs:
       build_scope:
-        description: "Build scope: full firmware image, fast board-only check, or 2-min defconfig-only check"
+        description: "Build scope: full (source + ImageBuilder), imagebuilder (~2m fast repack), board-only (~8m), or defconfig-only (~2m)"
         required: false
         default: full
         type: choice
         options:
           - full
+          - imagebuilder
           - board-only
           - defconfig-only
       ota_url_base:
         description: "Optional OTA base URL override (empty uses upstream.lock.json default)"
         required: false
         type: string
+      extra_packages:
+        description: "Optional space-separated extra packages for imagebuilder mode (e.g. 'htop -nano')"
+        required: false
+        type: string
       rebuild_toolchain:
         description: "Force rebuild of persistent toolchain-cache Release"
+        required: false
+        default: false
+        type: boolean
+      rebuild_caches:
+        description: "Bypass feeds, hostpkg, ccache, and gocache caches for a clean rebuild"
         required: false
         default: false
         type: boolean
@@ -62,7 +72,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Compute ImageBuilder & lock cache keys
+        id: repo_keys
+        run: |
+          ow_ver=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["anchor"]["openwrt_version"])')
+          feeds_hash=$(sha256sum upstream.lock.json | cut -c1-12)
+          dl_hash=$(sha256sum upstream.lock.json configs/fine3399.diffconfig | sha256sum | cut -c1-12)
+          ib_hash=$(find upstream.lock.json board packages -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-12)
+          ib_asset="imagebuilder-fine3399-ubuntu2404-${ow_ver}-${ib_hash}.tar.zst"
+          echo "ow_ver=$ow_ver" >> "$GITHUB_OUTPUT"
+          echo "feeds_hash=$feeds_hash" >> "$GITHUB_OUTPUT"
+          echo "dl_hash=$dl_hash" >> "$GITHUB_OUTPUT"
+          echo "ib_hash=$ib_hash" >> "$GITHUB_OUTPUT"
+          echo "ib_asset=$ib_asset" >> "$GITHUB_OUTPUT"
+          echo "ImageBuilder asset: $ib_asset"
+
+      # ── Fast ~2-min ImageBuilder repack path ──────────────────────────────
+      - name: Install lightweight tools for ImageBuilder mode
+        if: inputs.build_scope == 'imagebuilder'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd device-tree-compiler jq file rsync unzip
+
+      - name: Repack firmware using cached standalone ImageBuilder
+        if: inputs.build_scope == 'imagebuilder'
+        env:
+          EXTRA_PKGS: ${{ inputs.extra_packages }}
+        run: |
+          ib_asset="${{ steps.repo_keys.outputs.ib_asset }}"
+          if ! gh release download imagebuilder-cache --pattern "$ib_asset" --dir /tmp 2>/dev/null; then
+            echo "No matching standalone ImageBuilder ($ib_asset) in 'imagebuilder-cache' Release." >&2
+            echo "Run this workflow with build_scope=full once after changing upstream.lock.json, board/, or packages/." >&2
+            exit 1
+          fi
+          extra_arg=()
+          if [ -n "$EXTRA_PKGS" ]; then
+            extra_arg=(--extra-packages "$EXTRA_PKGS")
+          fi
+          ./scripts/build-imagebuilder.sh \
+            --ib-tar "/tmp/$ib_asset" \
+            --lock upstream.lock.json \
+            --dist dist \
+            "${extra_arg[@]}"
+          rm -f "/tmp/$ib_asset"
+
+      # ── Full / board-only / defconfig-only source build path ──────────────
       - name: Free runner disk space and install build dependencies
+        if: inputs.build_scope != 'imagebuilder'
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -83,34 +141,42 @@ jobs:
           df -h
 
       - name: Prepare locked iStoreOS source tree
+        if: inputs.build_scope != 'imagebuilder'
         run: |
           ./scripts/prepare-source.sh --lock upstream.lock.json --workdir build/istoreos --skip-feeds
 
-      - name: Compute deterministic cache keys
+      - name: Compute deterministic toolchain cache key
         id: keys
+        if: inputs.build_scope != 'imagebuilder'
         run: |
           tc_hash=$(git -C build/istoreos rev-parse HEAD:tools HEAD:toolchain | sha256sum | cut -c1-12)
-          ow_ver=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["anchor"]["openwrt_version"])')
-          dl_hash=$(sha256sum upstream.lock.json configs/fine3399.diffconfig | sha256sum | cut -c1-12)
+          ow_ver="${{ steps.repo_keys.outputs.ow_ver }}"
           asset="toolchain-fine3399-ubuntu2404-${ow_ver}-${tc_hash}.tar.zst"
           echo "tc_hash=$tc_hash" >> "$GITHUB_OUTPUT"
-          echo "dl_hash=$dl_hash" >> "$GITHUB_OUTPUT"
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
           echo "Toolchain cache asset: $asset"
 
+      - name: Restore locked feeds cache (feeds/)
+        id: feeds_restore
+        if: inputs.build_scope != 'imagebuilder' && inputs.rebuild_caches != true
+        uses: actions/cache/restore@v4
+        with:
+          path: build/istoreos/feeds
+          key: fine3399-feeds-v1-${{ steps.repo_keys.outputs.feeds_hash }}
+
       - name: Restore source download cache (dl/)
         id: dl_restore
-        if: inputs.build_scope != 'defconfig-only'
+        if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only'
         uses: actions/cache/restore@v4
         with:
           path: build/istoreos/dl
-          key: fine3399-dl-v1-${{ steps.keys.outputs.dl_hash }}
+          key: fine3399-dl-v1-${{ steps.repo_keys.outputs.dl_hash }}
           restore-keys: |
             fine3399-dl-v1-
 
       - name: Restore compiler cache (.ccache)
         id: ccache_restore
-        if: inputs.build_scope != 'defconfig-only'
+        if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && inputs.rebuild_caches != true
         uses: actions/cache/restore@v4
         with:
           path: build/istoreos/.ccache
@@ -121,7 +187,7 @@ jobs:
 
       - name: Restore Go build cache (.gocache)
         id: gocache_restore
-        if: inputs.build_scope != 'defconfig-only'
+        if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && inputs.rebuild_caches != true
         uses: actions/cache/restore@v4
         with:
           path: build/istoreos/.gocache
@@ -132,7 +198,7 @@ jobs:
 
       - name: Restore persistent toolchain-cache from GitHub Release
         id: tc_restore
-        if: inputs.rebuild_toolchain != true && inputs.build_scope != 'defconfig-only'
+        if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && inputs.rebuild_toolchain != true
         run: |
           asset="${{ steps.keys.outputs.asset }}"
           if gh release download toolchain-cache --pattern "$asset" --dir /tmp 2>/dev/null; then
@@ -145,20 +211,35 @@ jobs:
             echo "hit=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Restore hostpkg AFTER toolchain-cache so extracting staging_dir/ never overwrites hostpkg.
+      - name: Restore host packages cache (staging_dir/hostpkg)
+        id: hostpkg_restore
+        if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && inputs.rebuild_toolchain != true && inputs.rebuild_caches != true
+        uses: actions/cache/restore@v4
+        with:
+          path: build/istoreos/staging_dir/hostpkg
+          key: fine3399-hostpkg-v1-ubuntu2404-${{ steps.keys.outputs.tc_hash }}-${{ steps.repo_keys.outputs.feeds_hash }}
+
       - name: Update feeds and apply Fine3399 native board support
+        if: inputs.build_scope != 'imagebuilder'
         env:
           OTA_OVERRIDE: ${{ inputs.ota_url_base }}
+          FEEDS_HIT: ${{ steps.feeds_restore.outputs.cache-hit }}
         run: |
-          (cd build/istoreos && ./scripts/feeds update -a && ./scripts/feeds install -a)
-          args="--lock upstream.lock.json --workdir build/istoreos"
-          if [ -n "$OTA_OVERRIDE" ]; then
-            args="$args --ota-url-base $OTA_OVERRIDE"
+          if [ "$FEEDS_HIT" = "true" ]; then
+            echo "==> Restored feeds cache hit; refreshing local fine3399 feed and installing symlinks"
+            (cd build/istoreos && ./scripts/feeds update fine3399 && ./scripts/feeds install -a)
+          else
+            (cd build/istoreos && ./scripts/feeds update -a && ./scripts/feeds install -a)
           fi
-          # shellcheck disable=SC2086
-          ./scripts/apply.sh $args
+          args=(--lock upstream.lock.json --workdir build/istoreos)
+          if [ -n "$OTA_OVERRIDE" ]; then
+            args+=(--ota-url-base "$OTA_OVERRIDE")
+          fi
+          ./scripts/apply.sh "${args[@]}"
 
       - name: Compile and persist toolchain-cache when missed
-        if: steps.tc_restore.outputs.hit != 'true' && inputs.build_scope != 'defconfig-only'
+        if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && steps.tc_restore.outputs.hit != 'true'
         run: |
           ./scripts/build-firmware.sh \
             --lock upstream.lock.json \
@@ -181,24 +262,44 @@ jobs:
           rm -f "/tmp/$asset"
 
       - name: Build Fine3399 firmware (fast-fail board stage + world)
+        if: inputs.build_scope != 'imagebuilder'
         env:
           BUILD_SCOPE: ${{ inputs.build_scope || 'full' }}
+          IB_ASSET: ${{ steps.repo_keys.outputs.ib_asset }}
         run: |
-          scope_arg=""
+          scope_args=()
           if [ "$BUILD_SCOPE" = "board-only" ]; then
-            scope_arg="--board-only"
+            scope_args=(--board-only)
           elif [ "$BUILD_SCOPE" = "defconfig-only" ]; then
-            scope_arg="--defconfig-only"
+            scope_args=(--defconfig-only)
+          else
+            scope_args=(--with-imagebuilder --imagebuilder-out "/tmp/$IB_ASSET")
           fi
-          # shellcheck disable=SC2086
           ./scripts/build-firmware.sh \
             --lock upstream.lock.json \
             --workdir build/istoreos \
             --dist dist \
             --ccache \
             --skip-toolchain \
-            $scope_arg
+            "${scope_args[@]}"
 
+      - name: Persist standalone ImageBuilder to imagebuilder-cache Release
+        if: inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder'
+        run: |
+          ib_asset="${{ steps.repo_keys.outputs.ib_asset }}"
+          if [ -s "/tmp/$ib_asset" ]; then
+            ls -lh "/tmp/$ib_asset"
+            if ! gh release view imagebuilder-cache >/dev/null 2>&1; then
+              gh release create imagebuilder-cache \
+                --title "Persistent ImageBuilder Cache" \
+                --notes "Auto-managed standalone ImageBuilder tarballs for ~2-minute Fine3399 image repacking." \
+                --prerelease
+            fi
+            gh release upload imagebuilder-cache "/tmp/$ib_asset" --clobber
+            rm -f "/tmp/$ib_asset"
+          fi
+
+      # ── Shared artifact upload, verification, cache save, and OTA publish ─
       - name: Upload firmware build artifact
         if: inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
         uses: actions/upload-artifact@v4
@@ -214,8 +315,13 @@ jobs:
 
       - name: Prepare cache save state and enforce ccache size cap
         id: cache_state
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' }}
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' }}
         run: |
+          if [ -d build/istoreos/feeds/packages ]; then
+            echo "feeds_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "feeds_ready=false" >> "$GITHUB_OUTPUT"
+          fi
           if [ -f build/istoreos/.dl-complete ]; then
             echo "dl_ready=true" >> "$GITHUB_OUTPUT"
           else
@@ -233,23 +339,42 @@ jobs:
           else
             echo "gocache_ready=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -s build/istoreos/staging_dir/hostpkg/.hostpkg-stamps.list ]; then
+            echo "hostpkg_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hostpkg_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save locked feeds cache (feeds/)
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.feeds_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.feeds_ready == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/istoreos/feeds
+          key: fine3399-feeds-v1-${{ steps.repo_keys.outputs.feeds_hash }}
 
       - name: Save complete source download cache (dl/) even on compile failure
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && steps.dl_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.dl_ready == 'true' }}
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.dl_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.dl_ready == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: build/istoreos/dl
-          key: fine3399-dl-v1-${{ steps.keys.outputs.dl_hash }}
+          key: fine3399-dl-v1-${{ steps.repo_keys.outputs.dl_hash }}
+
+      - name: Save host packages cache (staging_dir/hostpkg)
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.hostpkg_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.hostpkg_ready == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/istoreos/staging_dir/hostpkg
+          key: fine3399-hostpkg-v1-ubuntu2404-${{ steps.keys.outputs.tc_hash }}-${{ steps.repo_keys.outputs.feeds_hash }}
 
       - name: Save compiler cache (.ccache) even on failure
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && steps.cache_state.outputs.ccache_ready == 'true' }}
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.cache_state.outputs.ccache_ready == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: build/istoreos/.ccache
           key: fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
 
       - name: Save Go build cache (.gocache) even on failure
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && steps.cache_state.outputs.gocache_ready == 'true' }}
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.cache_state.outputs.gocache_ready == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: build/istoreos/.gocache
