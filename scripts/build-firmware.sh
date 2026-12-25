@@ -57,6 +57,17 @@ dump_recent_errors() {
 	fi
 }
 
+run_download() {
+	local label="$1"
+	local dl_jobs="$2"
+	shift 2
+	echo "==> Downloading $label (-j$dl_jobs)"
+	if ! make "$@" -j"$dl_jobs"; then
+		echo "==> Download for $label failed; retrying single-threaded (-j1 V=s)" >&2
+		make "$@" -j1 V=s
+	fi
+}
+
 run_make() {
 	local label="$1"
 	shift
@@ -90,7 +101,10 @@ done
 
 if [ "$TOOLCHAIN_ONLY" -eq 1 ]; then
 	echo "==> Downloading and installing tools + toolchain (-j$JOBS)"
-	make tools/download toolchain/download -j8
+	# toolchain/gcc/initial and toolchain/gcc/final share the same tarball,
+	# so toolchain/download must run sequentially (-j1) to avoid a dl/ race.
+	run_download "host tools sources" 8 tools/download
+	run_download "toolchain sources" 1 toolchain/download
 	run_make "Build and install host tools" tools/install
 	run_make "Build and install target toolchain" toolchain/install
 
@@ -151,13 +165,12 @@ fi
 #   even if a later compilation step fails.
 # - Board-only mode only prefetches kernel + TF-A + U-Boot to keep iteration fast.
 if [ "$BOARD_ONLY" -eq 1 ]; then
-	echo "==> Prefetching board sources (kernel, TF-A, U-Boot)"
-	make target/linux/download \
+	run_download "board sources (kernel, TF-A, U-Boot)" 4 \
+		target/linux/download \
 		package/boot/arm-trusted-firmware-rockchip/download \
-		package/boot/uboot-rockchip/download -j4
+		package/boot/uboot-rockchip/download
 else
-	echo "==> Downloading all selected package sources"
-	make download -j8
+	run_download "all selected package sources" 8 download
 	find dl -size -1024c -exec ls -l {} \;
 	touch "$WORKDIR/.dl-complete"
 fi
