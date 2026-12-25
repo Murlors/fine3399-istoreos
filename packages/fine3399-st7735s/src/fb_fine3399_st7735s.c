@@ -110,7 +110,7 @@ static struct fbtft_display display = {
 	},
 };
 
-FBTFT_REGISTER_DRIVER(DRVNAME, "fine3399,st7735s", &display);
+FBTFT_REGISTER_SPI_DRIVER(DRVNAME, "fine3399", "st7735s", &display);
 
 MODULE_ALIAS("spi:" DRVNAME);
 MODULE_ALIAS("spi:fine3399-st7735s");

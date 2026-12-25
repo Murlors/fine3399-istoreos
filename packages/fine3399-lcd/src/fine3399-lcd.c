@@ -574,9 +574,11 @@ int main(void)
 		default_interface(current);
 		if (strcmp(current, metrics.iface)) { strcpy(metrics.iface, current); old_rx = counter(current, "rx"); old_tx = counter(current, "tx"); }
 		rx = counter(metrics.iface, "rx"); tx = counter(metrics.iface, "tx"); cpu_sample(&total, &idle);
-		delta_total = total - old_total; delta_idle = idle - old_idle;
-		metrics.rx_rate = elapsed > 0 ? (rx - old_rx) / elapsed : 0;
-		metrics.tx_rate = elapsed > 0 ? (tx - old_tx) / elapsed : 0;
+		delta_total = total >= old_total ? total - old_total : 0;
+		delta_idle = idle >= old_idle ? idle - old_idle : 0;
+		if (delta_idle > delta_total) delta_idle = delta_total;
+		metrics.rx_rate = (elapsed > 0 && rx >= old_rx) ? (rx - old_rx) / elapsed : 0;
+		metrics.tx_rate = (elapsed > 0 && tx >= old_tx) ? (tx - old_tx) / elapsed : 0;
 		metrics.cpu = delta_total ? (int)((delta_total - delta_idle) * 100 / delta_total) : 0;
 		metrics.online = interface_online(metrics.iface); metrics.memory = memory_percent(); metrics.storage = storage_percent(); metrics.temperature = temperature();
 		old_rx = rx; old_tx = tx; old_total = total; old_idle = idle; previous = now;

@@ -13,7 +13,7 @@ define Device/rumu3f_fine3399
 	kmod-usb-net-rtl8152 r8152-firmware \
 	kmod-brcmfmac cypress-firmware-43362-sdio fine3399-wifi-nvram \
 	kmod-fine3399-st7735s fine3399-lcd \
-	kmod-hwmon-pwmfan kmod-input-gpio-keys kmod-iio-rockchip-saradc \
+	kmod-hwmon-pwmfan kmod-iio-rockchip-saradc \
 	kmod-drm-rockchip
 endef
 TARGET_DEVICES += rumu3f_fine3399

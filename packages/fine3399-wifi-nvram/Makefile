@@ -28,6 +28,8 @@ define Package/fine3399-wifi-nvram/install
 	$(INSTALL_DIR) $(1)/lib/firmware/brcm
 	$(INSTALL_DATA) ./files/lib/firmware/brcm/brcmfmac43362-sdio.txt \
 		$(1)/lib/firmware/brcm/brcmfmac43362-sdio.txt
+	$(LN) brcmfmac43362-sdio.bin \
+		$(1)/lib/firmware/brcm/brcmfmac43362-sdio.rockchip,fine3399.bin
 	$(LN) brcmfmac43362-sdio.txt \
 		$(1)/lib/firmware/brcm/brcmfmac43362-sdio.rockchip,fine3399.txt
 	$(INSTALL_DIR) $(1)/etc/modules.d

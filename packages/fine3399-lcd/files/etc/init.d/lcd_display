@@ -31,6 +31,19 @@ start_service() {
 		return 0
 	}
 
+	# Detach fbcon when it binds to the ST7735S panel (/dev/fb0) so the console
+	# cursor does not blink over the status UI or race fbtft_deferred_io.
+	if [ "$fb_device" = "/dev/fb0" ]; then
+		[ -w /sys/class/graphics/fbcon/cursor_blink ] && \
+			echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
+		local vtcon
+		for vtcon in /sys/class/vtconsole/vtcon*; do
+			[ -r "$vtcon/name" ] || continue
+			grep -q "frame buffer device" "$vtcon/name" || continue
+			[ -w "$vtcon/bind" ] && echo 0 > "$vtcon/bind" 2>/dev/null || true
+		done
+	fi
+
 	procd_open_instance
 	procd_set_param command /usr/bin/fine3399-lcd
 	procd_set_param env \
