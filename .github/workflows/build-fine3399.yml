@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       build_scope:
-        description: "Build scope: full firmware image or fast board-only check (kernel + DTS + U-Boot + LCD/Wi-Fi)"
+        description: "Build scope: full firmware image, fast board-only check, or 2-min defconfig-only check"
         required: false
         default: full
         type: choice
         options:
           - full
           - board-only
+          - defconfig-only
       ota_url_base:
         description: "Optional OTA base URL override (empty uses upstream.lock.json default)"
         required: false
@@ -57,6 +58,7 @@ jobs:
       CCACHE_COMPRESS: "1"
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_SLOPPINESS: time_macros
+      GOCACHE: ${{ github.workspace }}/build/istoreos/.gocache
     steps:
       - uses: actions/checkout@v4
 
@@ -98,6 +100,7 @@ jobs:
 
       - name: Restore source download cache (dl/)
         id: dl_restore
+        if: inputs.build_scope != 'defconfig-only'
         uses: actions/cache/restore@v4
         with:
           path: build/istoreos/dl
@@ -107,6 +110,7 @@ jobs:
 
       - name: Restore compiler cache (.ccache)
         id: ccache_restore
+        if: inputs.build_scope != 'defconfig-only'
         uses: actions/cache/restore@v4
         with:
           path: build/istoreos/.ccache
@@ -115,9 +119,20 @@ jobs:
             fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-
             fine3399-ccache-v1-
 
+      - name: Restore Go build cache (.gocache)
+        id: gocache_restore
+        if: inputs.build_scope != 'defconfig-only'
+        uses: actions/cache/restore@v4
+        with:
+          path: build/istoreos/.gocache
+          key: fine3399-gocache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
+          restore-keys: |
+            fine3399-gocache-v1-${{ steps.keys.outputs.tc_hash }}-
+            fine3399-gocache-v1-
+
       - name: Restore persistent toolchain-cache from GitHub Release
         id: tc_restore
-        if: inputs.rebuild_toolchain != true
+        if: inputs.rebuild_toolchain != true && inputs.build_scope != 'defconfig-only'
         run: |
           asset="${{ steps.keys.outputs.asset }}"
           if gh release download toolchain-cache --pattern "$asset" --dir /tmp 2>/dev/null; then
@@ -143,7 +158,7 @@ jobs:
           ./scripts/apply.sh $args
 
       - name: Compile and persist toolchain-cache when missed
-        if: steps.tc_restore.outputs.hit != 'true'
+        if: steps.tc_restore.outputs.hit != 'true' && inputs.build_scope != 'defconfig-only'
         run: |
           ./scripts/build-firmware.sh \
             --lock upstream.lock.json \
@@ -172,6 +187,8 @@ jobs:
           scope_arg=""
           if [ "$BUILD_SCOPE" = "board-only" ]; then
             scope_arg="--board-only"
+          elif [ "$BUILD_SCOPE" = "defconfig-only" ]; then
+            scope_arg="--defconfig-only"
           fi
           # shellcheck disable=SC2086
           ./scripts/build-firmware.sh \
@@ -183,7 +200,7 @@ jobs:
             $scope_arg
 
       - name: Upload firmware build artifact
-        if: inputs.build_scope != 'board-only'
+        if: inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
         uses: actions/upload-artifact@v4
         with:
           name: fine3399-istoreos-${{ github.run_number }}
@@ -191,13 +208,13 @@ jobs:
           retention-days: 14
 
       - name: Verify firmware partition table, DTB, and core baseline
-        if: inputs.build_scope != 'board-only'
+        if: inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
         run: |
           python3 tools/verify_image.py --dist dist
 
       - name: Prepare cache save state and enforce ccache size cap
         id: cache_state
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' }}
         run: |
           if [ -f build/istoreos/.dl-complete ]; then
             echo "dl_ready=true" >> "$GITHUB_OUTPUT"
@@ -211,20 +228,32 @@ jobs:
           else
             echo "ccache_ready=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -d build/istoreos/.gocache ] && [ -n "$(find build/istoreos/.gocache -type f -print -quit 2>/dev/null)" ]; then
+            echo "gocache_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "gocache_ready=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Save complete source download cache (dl/) even on compile failure
-        if: ${{ !cancelled() && steps.dl_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.dl_ready == 'true' }}
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && steps.dl_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.dl_ready == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: build/istoreos/dl
           key: fine3399-dl-v1-${{ steps.keys.outputs.dl_hash }}
 
       - name: Save compiler cache (.ccache) even on failure
-        if: ${{ !cancelled() && steps.cache_state.outputs.ccache_ready == 'true' }}
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && steps.cache_state.outputs.ccache_ready == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: build/istoreos/.ccache
           key: fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
+
+      - name: Save Go build cache (.gocache) even on failure
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && steps.cache_state.outputs.gocache_ready == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/istoreos/.gocache
+          key: fine3399-gocache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
 
       - name: Upload failure build logs for fast diagnosis
         if: failure()
@@ -234,6 +263,7 @@ jobs:
           path: |
             build/istoreos/logs/
             build/istoreos/.config
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 3
 
@@ -246,7 +276,7 @@ jobs:
           retention-days: 7
 
       - name: Publish tagged GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && inputs.build_scope != 'board-only'
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
         run: |
           tag="${GITHUB_REF_NAME}"
           gh release create "$tag" dist/* \
@@ -255,7 +285,7 @@ jobs:
             || gh release upload "$tag" dist/* --clobber
 
       - name: Update native iStoreOS OTA Release channel
-        if: (startsWith(github.ref, 'refs/tags/v') || inputs.publish_ota == true) && inputs.build_scope != 'board-only'
+        if: (startsWith(github.ref, 'refs/tags/v') || inputs.publish_ota == true) && inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
         run: |
           img=$(find dist -maxdepth 1 -name '*-fine3399-squashfs-sysupgrade.img.gz' | head -n 1)
           mkdir -p /tmp/ota

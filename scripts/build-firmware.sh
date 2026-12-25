@@ -15,6 +15,7 @@ USE_CCACHE=0
 TOOLCHAIN_ONLY=0
 SKIP_TOOLCHAIN=0
 BOARD_ONLY=0
+DEFCONFIG_ONLY=0
 SKIP_FAST_FAIL=0
 BUILD_DATE=$(date -u +%Y%m%d%H)
 
@@ -28,6 +29,7 @@ while [ "$#" -gt 0 ]; do
 		--toolchain-only) TOOLCHAIN_ONLY=1; shift ;;
 		--skip-toolchain) SKIP_TOOLCHAIN=1; shift ;;
 		--board-only) BOARD_ONLY=1; shift ;;
+		--defconfig-only) DEFCONFIG_ONLY=1; shift ;;
 		--skip-fast-fail) SKIP_FAST_FAIL=1; shift ;;
 		--build-date) BUILD_DATE="$2"; shift 2 ;;
 		*) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -97,14 +99,37 @@ if [ "$USE_CCACHE" -eq 1 ]; then
 fi
 make defconfig
 
-echo "==> Checking core board config invariants"
+echo "==> Checking core board and iStoreOS config invariants"
+missing_syms=()
 for sym in \
 	"CONFIG_TARGET_rockchip_armv8_DEVICE_rumu3f_fine3399=y" \
 	"CONFIG_TARGET_ROOTFS_SQUASHFS=y" \
 	"CONFIG_PACKAGE_kmod-fine3399-st7735s=y" \
-	"CONFIG_PACKAGE_fine3399-lcd=y"; do
-	grep -Fxq "$sym" .config || { echo "Expected core symbol missing after defconfig: $sym" >&2; exit 1; }
+	"CONFIG_PACKAGE_fine3399-lcd=y" \
+	"CONFIG_PACKAGE_luci-app-store=y" \
+	"CONFIG_PACKAGE_luci-app-quickstart=y"; do
+	if ! grep -Fxq "$sym" .config; then
+		missing_syms+=("$sym")
+	fi
 done
+
+if [ "${#missing_syms[@]}" -gt 0 ]; then
+	echo "Expected core symbol(s) missing after defconfig: ${missing_syms[*]}" >&2
+	echo "--- package/feeds/store & linkease_nas_luci ---" >&2
+	ls -la package/feeds/store package/feeds/linkease_nas_luci >&2 || true
+	echo "--- matching lines in .config ---" >&2
+	grep -E 'PACKAGE_(luci-app-store|luci-app-quickstart|luci-lib-taskd|luci-lib-xterm|taskd|tar|libuci-lua|script-utils|coreutils|fine3399)' .config >&2 || true
+	echo "--- Kconfig stanzas in tmp/.config-package.in ---" >&2
+	for pkg in PACKAGE_luci-app-store PACKAGE_luci-app-quickstart PACKAGE_luci-lib-taskd PACKAGE_taskd; do
+		awk -v sym="$pkg" '$0 ~ "^[[:space:]]*(menu)?config " sym "$"{p=1} p{print; if (/^[[:space:]]*$/) p=0}' tmp/.config-package.in >&2 || true
+	done
+	exit 1
+fi
+
+if [ "$DEFCONFIG_ONLY" -eq 1 ]; then
+	echo "==> Defconfig invariant check passed"
+	exit 0
+fi
 
 if [ "$TOOLCHAIN_ONLY" -eq 1 ]; then
 	echo "==> Downloading and installing tools + toolchain (-j$JOBS)"
