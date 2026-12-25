@@ -37,6 +37,12 @@ done
 [ -d "$WORKDIR" ] || { echo "Missing prepared workdir: $WORKDIR" >&2; exit 2; }
 [ -f "$LOCK_FILE" ] || { echo "Missing lock file: $LOCK_FILE" >&2; exit 2; }
 
+# Resolve CLI paths to absolute paths before cd "$WORKDIR" so relative
+# --workdir/--dist/--lock flags work reliably throughout the script.
+WORKDIR=$(CDPATH= cd -- "$WORKDIR" && pwd)
+LOCK_FILE=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$LOCK_FILE")
+DIST_DIR=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$DIST_DIR")
+
 OPENWRT_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["openwrt_version"])' "$LOCK_FILE")
 ISTOREOS_COMMIT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["istoreos"]["commit"])' "$LOCK_FILE")
 ANCHOR_RELEASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["release"])' "$LOCK_FILE")
@@ -86,7 +92,8 @@ echo "==> Ensuring local fine3399 feed is installed"
 echo "==> Expanding configs/fine3399.diffconfig"
 cp "$REPO_DIR/configs/fine3399.diffconfig" .config
 if [ "$USE_CCACHE" -eq 1 ]; then
-	echo "CONFIG_CCACHE=y" >> .config
+	# OpenWrt's CONFIG_CCACHE depends on CONFIG_DEVEL; without it defconfig strips CCACHE.
+	printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
 fi
 make defconfig
 
@@ -124,20 +131,20 @@ fi
 # so OpenWrt's timestamp.pl does not trigger a full toolchain rebuild.
 if [ "$SKIP_TOOLCHAIN" -eq 1 ]; then
 	tc_ready=1
-	ls staging_dir/host/stamp/.tools_compile_* >/dev/null 2>&1 || tc_ready=0
-	ls staging_dir/toolchain-*/stamp/.gcc_final_installed >/dev/null 2>&1 || tc_ready=0
 	[ -x staging_dir/host/bin/mkimage ] || tc_ready=0
+	[ -f staging_dir/host/stamp/.mkimage_installed ] || tc_ready=0
+	ls staging_dir/toolchain-*/stamp/.gcc_final_installed >/dev/null 2>&1 || tc_ready=0
 	ls staging_dir/toolchain-*/bin/*-gcc >/dev/null 2>&1 || tc_ready=0
-	if [ "$USE_CCACHE" -eq 1 ] && [ ! -x staging_dir/host/bin/ccache ]; then
-		tc_ready=0
-	fi
 
 	if [ "$tc_ready" -eq 1 ]; then
 		echo "==> Restored toolchain cache verified; preparing build_dir skeletons and stamps"
-		mkdir -p build_dir/host/stamp
+		if [ "$USE_CCACHE" -eq 1 ] && [ ! -x staging_dir/host/bin/ccache ] && command -v ccache >/dev/null 2>&1; then
+			ln -sf "$(command -v ccache)" staging_dir/host/bin/ccache
+		fi
+		mkdir -p build_dir/host/stamp build_dir/hostpkg staging_dir/hostpkg/stamp
 		for tdir in staging_dir/target-*; do
 			[ -d "$tdir" ] || continue
-			mkdir -p "build_dir/$(basename "$tdir")/stamp"
+			mkdir -p "build_dir/$(basename "$tdir")/stamp" "$tdir/stamp"
 			touch "$tdir/.prepared"
 		done
 		touch staging_dir/host/.prepared
