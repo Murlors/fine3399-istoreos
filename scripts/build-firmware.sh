@@ -102,7 +102,8 @@ echo "==> Expanding configs/fine3399.diffconfig"
 cp "$REPO_DIR/configs/fine3399.diffconfig" .config
 if [ "$USE_CCACHE" -eq 1 ]; then
 	# OpenWrt's CONFIG_CCACHE depends on CONFIG_DEVEL; without it defconfig strips CCACHE.
-	printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+	# Also pin OpenWrt's Go build cache dir so .gocache is actually populated & reused.
+	printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\nCONFIG_GOLANG_BUILD_CACHE_DIR="%s/.gocache"\n' "$WORKDIR" >> .config
 fi
 if [ "$WITH_IMAGEBUILDER" -eq 1 ]; then
 	printf '\nCONFIG_IB=y\nCONFIG_IB_STANDALONE=y\n' >> .config
