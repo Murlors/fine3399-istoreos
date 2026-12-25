@@ -8,12 +8,12 @@ benign package tweaks or ptgen alignment differences do not cause false CI failu
 from __future__ import annotations
 
 import argparse
-import gzip
 import json
 import re
 import shutil
 import struct
 import subprocess
+import zlib
 from pathlib import Path
 
 SECTOR_SIZE = 512
@@ -92,9 +92,35 @@ def parse_mbr(mbr: bytes) -> list[tuple[int, int, int]]:
     return partitions
 
 
+def decompress_gzip_stream(img_gz: Path) -> tuple[bytes, bytes]:
+    """Decompress the primary gzip stream and return (payload, trailing_metadata).
+
+    OpenWrt's ``append-metadata`` appends a JSON + FWx0 trailer after the gzip
+    EOF marker, which causes Python's ``gzip.open().read()`` to raise
+    ``BadGzipFile`` when it attempts to read a second concatenated gzip member.
+    """
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunks: list[bytes] = []
+    trailing = bytearray()
+    with img_gz.open("rb") as fh:
+        while True:
+            buf = fh.read(1024 * 1024)
+            if not buf:
+                break
+            if not decompressor.eof:
+                chunks.append(decompressor.decompress(buf))
+                if decompressor.eof:
+                    trailing.extend(decompressor.unused_data)
+            else:
+                trailing.extend(buf)
+    if not decompressor.eof:
+        raise VerificationError("Truncated or invalid gzip image stream")
+    chunks.append(decompressor.flush())
+    return b"".join(chunks), bytes(trailing)
+
+
 def verify_sysupgrade_image(img_gz: Path) -> dict[str, object]:
-    with gzip.open(img_gz, "rb") as fh:
-        raw = fh.read()
+    raw, trailing = decompress_gzip_stream(img_gz)
 
     if len(raw) < (EXPECTED_BOOT_LBA + 16) * SECTOR_SIZE:
         raise VerificationError(f"Image too small: {len(raw)} bytes")
@@ -132,6 +158,7 @@ def verify_sysupgrade_image(img_gz: Path) -> dict[str, object]:
 
     return {
         "image_bytes": len(raw),
+        "has_sysupgrade_metadata": b"metadata_version" in trailing,
         "p1": {"start_lba": p1_start, "sectors": p1_count, "mib": round(p1_count * SECTOR_SIZE / (1024 * 1024), 1)},
         "p2": {"start_lba": p2_start, "sectors": p2_count, "mib": round(p2_count * SECTOR_SIZE / (1024 * 1024), 1), "magic": "hsqs"},
         "p3": {"start_lba": p3_start, "sectors": p3_count, "magic": "RESET000"},

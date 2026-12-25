@@ -157,6 +157,9 @@ class RepoContractTests(unittest.TestCase):
             img_gz = dist / "istoreos-25.12.7-2026122518-fine3399-squashfs-sysupgrade.img.gz"
             with gzip.open(img_gz, "wb", compresslevel=1) as fh:
                 fh.write(buf)
+            # Mimic OpenWrt's append-metadata trailer appended after the gzip EOF.
+            with img_gz.open("ab") as fh:
+                fh.write(b'{  "metadata_version": "1.1", "supported_devices": ["rockchip,fine3399"] }\nFWx0')
 
             manifest = dist / "packages.manifest"
             manifest.write_text(
