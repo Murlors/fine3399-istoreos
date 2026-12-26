@@ -149,11 +149,11 @@ struct config {
 };
 
 struct sensor_paths {
-	char cpu_temp[128];
-	char gpu_temp[128];
-	char nvme_temp[128];
-	char fan_cur[128];
-	char fan_max[128];
+	char cpu_temp[300];
+	char gpu_temp[300];
+	char nvme_temp[300];
+	char fan_cur[300];
+	char fan_max[300];
 	bool ready;
 };
 
@@ -952,7 +952,7 @@ static void discover_sensor_paths(void)
 
 	if ((d = opendir("/sys/class/thermal"))) {
 		while ((e = readdir(d))) {
-			char p_type[128], name[64];
+			char p_type[300], name[64];
 			if (strncmp(e->d_name, "thermal_zone", 12) == 0) {
 				snprintf(p_type, sizeof(p_type), "/sys/class/thermal/%s/type", e->d_name);
 				read_file_buf(p_type, name, sizeof(name));
@@ -974,7 +974,7 @@ static void discover_sensor_paths(void)
 	}
 	if ((d = opendir("/sys/class/hwmon"))) {
 		while ((e = readdir(d))) {
-			char p_name[128], name[64];
+			char p_name[300], name[64];
 			if (strncmp(e->d_name, "hwmon", 5) != 0) continue;
 			snprintf(p_name, sizeof(p_name), "/sys/class/hwmon/%s/name", e->d_name);
 			if (read_file_buf(p_name, name, sizeof(name)) > 0 &&
@@ -1142,9 +1142,12 @@ static void get_time_strings(char hm[8], char md[8], char ymd[16], int *min_of_d
 	time_t now = time(NULL);
 	struct tm tm_v;
 	localtime_r(&now, &tm_v);
-	snprintf(hm, 8, "%02d:%02d", tm_v.tm_hour, tm_v.tm_min);
-	snprintf(md, 8, "%02d-%02d", tm_v.tm_mon + 1, tm_v.tm_mday);
-	snprintf(ymd, 16, "%04d-%02d-%02d", tm_v.tm_year + 1900, tm_v.tm_mon + 1, tm_v.tm_mday);
+	snprintf(hm, 8, "%02u:%02u", (unsigned)tm_v.tm_hour % 100u, (unsigned)tm_v.tm_min % 100u);
+	snprintf(md, 8, "%02u-%02u", (unsigned)(tm_v.tm_mon + 1) % 100u, (unsigned)tm_v.tm_mday % 100u);
+	snprintf(ymd, 16, "%04u-%02u-%02u",
+	         (unsigned)(tm_v.tm_year + 1900) % 10000u,
+	         (unsigned)(tm_v.tm_mon + 1) % 100u,
+	         (unsigned)tm_v.tm_mday % 100u);
 	if (min_of_day) *min_of_day = tm_v.tm_hour * 60 + tm_v.tm_min;
 }
 
@@ -1213,7 +1216,7 @@ static void render_idle(uint16_t *fb, const struct config *cfg, const struct met
 	const struct palette *pal = &PALETTES[cfg->palette_idx & 3];
 	uint16_t tcol = temp_color(m->cpu_temp);
 	int phase = (int)(tick & 1);
-	char tbuf[12];
+	char tbuf[16];
 	if (m->cpu_temp >= 0) snprintf(tbuf, sizeof(tbuf), "%d°C", m->cpu_temp);
 	else snprintf(tbuf, sizeof(tbuf), "--°C");
 
@@ -1290,7 +1293,7 @@ static void render_transfer(uint16_t *fb, const struct config *cfg, const struct
 {
 	const struct palette *pal = &PALETTES[cfg->palette_idx & 3];
 	uint16_t tcol = temp_color(m->cpu_temp);
-	char tbuf[12], dnum[16], unum[16];
+	char tbuf[16], dnum[16], unum[16];
 	const char *dunit = "MB/s", *uunit = "MB/s";
 	if (m->cpu_temp >= 0) snprintf(tbuf, sizeof(tbuf), "%d°C", m->cpu_temp);
 	else snprintf(tbuf, sizeof(tbuf), "--°C");
@@ -1390,7 +1393,7 @@ static void render_network(uint16_t *fb, const struct config *cfg, const struct 
 {
 	const struct palette *pal = &PALETTES[cfg->palette_idx & 3];
 	const struct page_cfg *pc = get_page_cfg(cfg, PAGE_NETWORK);
-	char rows[3][24], buf[32], rx_s[16], tx_s[16];
+	char rows[3][24], buf[40], rx_s[16], tx_s[16];
 	int rc = 0, i;
 
 	split_csv(pc->slot_a[0] ? pc->slot_a : "wan_ip,today,uptime", rows, 3, &rc);
@@ -1427,8 +1430,9 @@ static void render_network(uint16_t *fb, const struct config *cfg, const struct 
 			text57(fb, 6, y, "IFACE", 1, pal->muted);
 			text57_right(fb, 154, y, m->wan_iface[0] ? m->wan_iface : "--", 1, pal->down);
 		} else {
-			long d = m->uptime_sec / 86400, h = (m->uptime_sec % 86400) / 3600, mn = (m->uptime_sec % 3600) / 60;
-			snprintf(buf, sizeof(buf), "%ldD %02ldH %02ldM", d, h, mn);
+			unsigned long u = m->uptime_sec > 0 ? (unsigned long)m->uptime_sec : 0ul;
+			unsigned long d = u / 86400ul, h = (u % 86400ul) / 3600ul, mn = (u % 3600ul) / 60ul;
+			snprintf(buf, sizeof(buf), "%luD %02luH %02luM", d, h, mn);
 			text57(fb, 6, y, "UPTIME", 1, pal->muted);
 			text57_right(fb, 154, y, buf, 1, pal->text);
 		}
@@ -1457,7 +1461,8 @@ static void render_wandown(uint16_t *fb, const struct config *cfg, const struct 
 	const struct palette *pal = &PALETTES[cfg->palette_idx & 3];
 	int link_ok = force_no_cable ? 0 : m->link_up;
 	char tmr[16];
-	snprintf(tmr, sizeof(tmr), "%02d:%02d", (m->outage_sec / 60) % 100, m->outage_sec % 60);
+	unsigned out_s = m->outage_sec > 0 ? (unsigned)m->outage_sec : 0u;
+	snprintf(tmr, sizeof(tmr), "%02u:%02u", (out_s / 60u) % 100u, out_s % 60u);
 
 	draw_alert_chrome(fb, pal, link_ok ? C_MINT : C_CORAL, link_ok ? "LINK UP" : "NO CABLE", NULL, hm, tick);
 	draw_broken_plug(fb, 8, 24, pal->bg, (int)(tick & 1));
@@ -1515,7 +1520,7 @@ static void render_diskfull(uint16_t *fb, const struct config *cfg, const struct
 	int free_g = ovl ? m->overlay_free_gb : m->ssd_free_gb;
 	int total_g = ovl ? m->overlay_total_gb : m->ssd_total_gb;
 	const char *lbl = ovl ? "OVERLAY" : (m->ssd_label[0] ? m->ssd_label : "NVMe");
-	char num[12], buf[24];
+	char num[16], buf[32];
 
 	draw_alert_chrome(fb, pal, C_CORAL, "DISK FULL", NULL, hm, tick);
 	draw_ssd_icon(fb, 10, 24, pal->bg, pal->slot, pal->muted);
@@ -1540,9 +1545,10 @@ static void render_svcdown(uint16_t *fb, const struct config *cfg, const struct 
 	const char *svc = m->failed_svc[0] ? m->failed_svc : "OPENCLASH";
 	char name[14], tmr[16];
 	int scale, i;
+	unsigned ds = m->svc_down_sec > 0 ? (unsigned)m->svc_down_sec : 0u;
 	snprintf(name, sizeof(name), "%.11s", svc);
 	for (i = 0; name[i]; i++) name[i] = (char)toupper((unsigned char)name[i]);
-	snprintf(tmr, sizeof(tmr), "%02d:%02d", (m->svc_down_sec / 60) % 100, m->svc_down_sec % 60);
+	snprintf(tmr, sizeof(tmr), "%02u:%02u", (ds / 60u) % 100u, ds % 60u);
 
 	draw_alert_chrome(fb, pal, C_CORAL, "SVC DOWN", NULL, hm, tick);
 	round_card(fb, 10, 23, 26, 24, RGB(36, 12, 18), C_CORAL);
