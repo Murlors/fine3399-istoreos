@@ -48,14 +48,15 @@ tests/                      # 本地契约与幂等注入测试
 ### 1. GitHub Actions（推荐）
 - 推送或 PR 自动运行 `CI Test`（shell 语法 + 单元测试）。
 - 每周一 `Check Upstream iStoreOS Release` 自动检查 KoolCenter 官方 `r4s` 25.12 锚点，有新正式版时自动创建更新 `upstream.lock.json` 的 PR。
-- 手动触发 **Build Fine3399 iStoreOS**（或推送 `v*` 标签）执行构建，内置多层缓存与极速迭代模式：
-  - **永久 Release 缓存**：`toolchain-cache`（完整工具链 `staging_dir`）与 `imagebuilder-cache`（独立离线 ImageBuilder）持久化在 GitHub Release，不受 7 天淘汰影响。
-  - **分层 Actions 缓存**：`feeds/`、`dl/`、`staging_dir/hostpkg`（含 Go/Python3/gettext/Samba4 宿主机工具）、`.ccache` 与 `.gocache` 全部独立缓存，`dl/`、`.ccache`、`.gocache` 编译失败时同样保存；并且 `apply.sh` 仅编译 Fine3399 单个 U-Boot 目标（跳过上游 5 块无关开发板）。
+- 手动触发 **Build Fine3399 iStoreOS**（勾选 `publish_release=true` 后在构建与校验全通过时自动发版；也兼容推送 `v*` 标签），内置多层缓存与极速迭代模式：
+  - **永久 Release 缓存（Pre-release）**：`toolchain-cache`（工具链 `staging_dir`）与 `imagebuilder-cache`（独立离线 ImageBuilder，自动仅保留最新 1 份）持久化在 GitHub Release，不受 7 天淘汰影响。
+  - **分层 Actions 缓存（自动瘦身）**：`feeds/`、`dl/`、`staging_dir/hostpkg`、`.ccache` 与 `.gocache` 全部独立缓存并自动按前缀仅留最新 1 份（稳定控制在 ~3.3 GiB，不撞 10 GiB 配额），`dl/` 无新增源码时跳过重复上传；并且 `apply.sh` 仅编译 Fine3399 单个 U-Boot 目标。
+  - **统一版本与精简发版**：采用北京时间 10 位时间戳（`v25.12.7-YYYYMMDDHH`，Tag、固件包名、系统内 `DISTRIB_REVISION` 与 OTA 索引严格一致）；正式版 Release 仅附固件 `.img.gz` 与 `SHA256SUMS` 并生成 Markdown 版本摘要；`ota` Pre-release 通道仅留必需 3 件套（最新固件、`version.latest.v2`、`version.index.v2`）。
   - **四种构建粒度（`build_scope`）**：
-    - `full`（默认）：源码全量构建（带快失败板级前置阶段）并同步刷新 `imagebuilder-cache`；
-    - `imagebuilder`（~2–3 分钟）：复用已缓存的独立 ImageBuilder，仅改 `files/` 脚本/默认配置或增删用户态包时极速重新打包；
-    - `board-only`（~8 分钟）：仅编译内核/DTS、TF-A/U-Boot 与 Fine3399 三个硬件包；
-    - `defconfig-only`（~2 分钟）：仅校验 `defconfig` 核心选包依赖树。
+    - `full`（默认）：源码全量构建（带快失败板级前置阶段），支持发版并同步刷新 `imagebuilder-cache`；
+    - `imagebuilder`（~2 分钟）：复用缓存的独立 ImageBuilder 并自动刷写新版本号，改 `files/` 脚本/默认配置或增删用户态包时可直接勾选 `publish_release=true` 极速发版与推 OTA；
+    - `board-only`（~7 分钟）：仅编译内核/DTS、TF-A/U-Boot 与 Fine3399 硬件包（跳过非必要清盘）；
+    - `defconfig-only`（~1 分钟）：仅校验 `defconfig` 核心选包依赖树。
   - **自动排障日志**：全程启用 `BUILD_LOG=1`，失败自动上传 `failure-logs-*`（含 `logs/` 与 `.config`）。
 
 ### 2. 本地 Linux（Ubuntu 24.04 x86_64，非 root 用户）

@@ -5,6 +5,10 @@ WORKDIR ?= build/istoreos
 OTA_URL_BASE ?=
 
 test:
+	bash -n scripts/*.sh
+	sh -n files/etc/board.d/* files/etc/uci-defaults/* files/lib/preinit/*
+	sh -n packages/fine3399-lcd/files/etc/init.d/lcd_display
+	sh -n packages/fine3399-wifi-nvram/files/etc/init.d/fine3399-wifi
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 check-upstream:

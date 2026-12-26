@@ -42,6 +42,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: build-fine3399-${{ github.ref }}
@@ -52,7 +53,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run repository tests
         run: make test
 
@@ -70,7 +71,7 @@ jobs:
       CCACHE_SLOPPINESS: time_macros
       GOCACHE: ${{ github.workspace }}/build/istoreos/.gocache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Compute ImageBuilder, lock cache keys, and unified build stamp
         id: repo_keys
@@ -137,13 +138,16 @@ jobs:
         if: inputs.build_scope != 'imagebuilder'
         env:
           DEBIAN_FRONTEND: noninteractive
+          BUILD_SCOPE: ${{ inputs.build_scope || 'full' }}
         run: |
-          # Clean large unused preinstalled SDKs in parallel while refreshing apt metadata.
-          sudo rm -rf /usr/share/dotnet &
-          sudo rm -rf /opt/ghc &
-          sudo rm -rf /usr/local/lib/android &
-          sudo rm -rf /usr/local/share/boost &
-          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          if [ "$BUILD_SCOPE" = "full" ]; then
+            # Clean large unused preinstalled SDKs in parallel while refreshing apt metadata.
+            sudo rm -rf /usr/share/dotnet &
+            sudo rm -rf /opt/ghc &
+            sudo rm -rf /usr/local/lib/android &
+            sudo rm -rf /usr/local/share/boost &
+            sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential flex bison g++ gawk gettext git libncurses-dev \
@@ -151,7 +155,9 @@ jobs:
             rsync swig unzip zlib1g-dev file wget curl ccache zstd \
             device-tree-compiler jq
           wait
-          sudo docker image prune -a -f >/dev/null 2>&1 || true
+          if [ "$BUILD_SCOPE" = "full" ]; then
+            sudo docker image prune -a -f >/dev/null 2>&1 || true
+          fi
           df -h
 
       - name: Prepare locked iStoreOS source tree
@@ -173,7 +179,7 @@ jobs:
       - name: Restore locked feeds cache (feeds/)
         id: feeds_restore
         if: inputs.build_scope != 'imagebuilder' && inputs.rebuild_caches != true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: build/istoreos/feeds
           key: fine3399-feeds-v1-${{ steps.repo_keys.outputs.feeds_hash }}
@@ -181,17 +187,24 @@ jobs:
       - name: Restore source download cache (dl/)
         id: dl_restore
         if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: build/istoreos/dl
           key: fine3399-dl-v1-${{ steps.repo_keys.outputs.dl_hash }}
           restore-keys: |
             fine3399-dl-v1-
 
+      - name: Snapshot restored dl/ count
+        id: dl_snapshot
+        if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only'
+        run: |
+          count=$(find build/istoreos/dl -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+
       - name: Restore compiler cache (.ccache)
         id: ccache_restore
         if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && inputs.rebuild_caches != true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: build/istoreos/.ccache
           key: fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
@@ -202,7 +215,7 @@ jobs:
       - name: Restore Go build cache (.gocache)
         id: gocache_restore
         if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && inputs.rebuild_caches != true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: build/istoreos/.gocache
           key: fine3399-gocache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
@@ -229,7 +242,7 @@ jobs:
       - name: Restore host packages cache (staging_dir/hostpkg)
         id: hostpkg_restore
         if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && inputs.rebuild_toolchain != true && inputs.rebuild_caches != true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: build/istoreos/staging_dir/hostpkg
           key: fine3399-hostpkg-v1-ubuntu2404-${{ steps.keys.outputs.tc_hash }}-${{ steps.repo_keys.outputs.feeds_hash }}
@@ -323,7 +336,7 @@ jobs:
       # ── Shared artifact upload, verification, cache save, and OTA publish ─
       - name: Upload firmware build artifact
         if: inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fine3399-istoreos-${{ github.run_number }}
           path: dist/
@@ -337,13 +350,16 @@ jobs:
       - name: Prepare cache save state and enforce ccache size cap
         id: cache_state
         if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' }}
+        env:
+          DL_BEFORE: ${{ steps.dl_snapshot.outputs.count || '0' }}
         run: |
           if [ -d build/istoreos/feeds/packages ]; then
             echo "feeds_ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "feeds_ready=false" >> "$GITHUB_OUTPUT"
           fi
-          if [ -f build/istoreos/.dl-complete ]; then
+          dl_after=$(find build/istoreos/dl -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+          if [ -f build/istoreos/.dl-complete ] && { [ "$DL_BEFORE" -eq 0 ] || [ "$dl_after" -gt "$DL_BEFORE" ]; }; then
             echo "dl_ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "dl_ready=false" >> "$GITHUB_OUTPUT"
@@ -368,42 +384,52 @@ jobs:
 
       - name: Save locked feeds cache (feeds/)
         if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.feeds_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.feeds_ready == 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: build/istoreos/feeds
           key: fine3399-feeds-v1-${{ steps.repo_keys.outputs.feeds_hash }}
 
       - name: Save complete source download cache (dl/) even on compile failure
         if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.dl_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.dl_ready == 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: build/istoreos/dl
           key: fine3399-dl-v1-${{ steps.repo_keys.outputs.dl_hash }}
 
       - name: Save host packages cache (staging_dir/hostpkg)
         if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.hostpkg_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.hostpkg_ready == 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: build/istoreos/staging_dir/hostpkg
           key: fine3399-hostpkg-v1-ubuntu2404-${{ steps.keys.outputs.tc_hash }}-${{ steps.repo_keys.outputs.feeds_hash }}
 
       - name: Save compiler cache (.ccache) even on failure
         if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.cache_state.outputs.ccache_ready == 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: build/istoreos/.ccache
           key: fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
 
       - name: Save Go build cache (.gocache) even on failure
         if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.cache_state.outputs.gocache_ready == 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: build/istoreos/.gocache
           key: fine3399-gocache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
 
+      - name: Prune older Actions caches to stay well under 10 GiB cap
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' }}
+        run: |
+          for prefix in fine3399-dl-v1- fine3399-ccache-v1- fine3399-gocache-v1- fine3399-hostpkg-v1- fine3399-feeds-v1-; do
+            ids=$(gh cache list --key "$prefix" --sort created_at --order desc --limit 20 --json id --jq '.[1:][].id' 2>/dev/null || true)
+            for cid in $ids; do
+              gh cache delete "$cid" || true
+            done
+          done
+
       - name: Upload failure build logs for fast diagnosis
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: failure-logs-${{ github.run_number }}
           path: |
@@ -415,7 +441,7 @@ jobs:
 
       - name: Upload board-only artifacts
         if: inputs.build_scope == 'board-only'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fine3399-board-check-${{ github.run_number }}
           path: dist/board-check/

@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check KoolCenter r4s anchor for new 25.12 release
         id: check
@@ -59,7 +59,7 @@ jobs:
           - **OpenWrt base**: \`${OPENWRT_VERSION}\`
           - **iStoreOS commit**: \`${COMMIT}\`
 
-          Review the upstream changes, merge this PR, then run **Build Fine3399 iStoreOS** or push a \`v*\` tag to publish the firmware and update OTA metadata.
+          Review the upstream changes, merge this PR, then run **Build Fine3399 iStoreOS** with \`publish_release=true\` (or push a \`v*\` tag) to publish the Release and update the OTA channel.
           EOF
           )"
           fi
