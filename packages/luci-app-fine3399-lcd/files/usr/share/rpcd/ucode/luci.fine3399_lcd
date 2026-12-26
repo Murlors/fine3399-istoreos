@@ -1,0 +1,202 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { md5 } from 'digest';
+import {
+	access, basename, dirname, glob, lsdir, mkdir, open, popen,
+	readfile, rename, stat, unlink, writefile
+} from 'fs';
+
+const STATUS_PATH = '/tmp/run/fine3399-lcd.json';
+const CMD_PATH = '/tmp/run/fine3399-lcd.cmd';
+const CUSTOM_DIR = '/etc/fine3399-lcd';
+const CUSTOM_BG = '/etc/fine3399-lcd/custom_idle.rgb565';
+const FRAME_BYTES = 25600;
+
+const ALLOWED_PAGES = [
+	'auto', 'idle', 'transfer', 'hardware', 'network',
+	'wandown', 'nocable', 'hot', 'nvmehot', 'diskfull', 'svcdown'
+];
+
+const IGNORED_INIT = [
+	'boot', 'bootcount', 'done', 'gpio_switch', 'led', 'log', 'network',
+	'rcS', 'rpcd', 'sysctl', 'sysfixtime', 'sysntpd', 'system', 'ubus',
+	'ucitrack', 'umount', 'urandom_seed', 'lcd_display'
+];
+
+function findFbDevice() {
+	for (let p in (glob('/sys/class/graphics/fb*/name') ?? [])) {
+		const name = trim(readfile(p) ?? '');
+		if (index(name, 'st7735') >= 0 || index(name, 'fb_fine3399_st7') >= 0)
+			return '/dev/' + basename(dirname(p));
+	}
+	return null;
+}
+
+function daemonRunning(pid) {
+	if (type(pid) == 'int' && pid > 0) {
+		const comm = trim(readfile(`/proc/${pid}/comm`) ?? '');
+		if (comm == 'fine3399-lcd')
+			return true;
+	}
+	const fd = popen('pidof fine3399-lcd 2>/dev/null');
+	if (!fd) return false;
+	const out = trim(fd.read('all') ?? '');
+	fd.close();
+	return length(out) > 0;
+}
+
+function signalDaemon(line) {
+	writefile(CMD_PATH, line + '\n');
+	const fd = popen('killall -USR1 fine3399-lcd 2>/dev/null');
+	if (fd) fd.close();
+}
+
+function listIfaces() {
+	const out = [];
+	for (let name in (lsdir('/sys/class/net') ?? [])) {
+		if (name != 'lo' && substr(name, 0, 1) != '.')
+			push(out, name);
+	}
+	return sort(out);
+}
+
+function listMounts() {
+	const out = [];
+	const seen = {};
+	const text = readfile('/proc/mounts') ?? '';
+	for (let line in split(text, '\n')) {
+		const cols = split(line, ' ');
+		if (length(cols) < 2) continue;
+		const mnt = cols[1];
+		if ((mnt == '/overlay' || substr(mnt, 0, 5) == '/mnt/') && !seen[mnt]) {
+			seen[mnt] = true;
+			push(out, mnt);
+		}
+	}
+	return sort(out);
+}
+
+function listServices() {
+	const out = [];
+	for (let name in (lsdir('/etc/init.d') ?? [])) {
+		if (substr(name, 0, 1) == '.' || index(IGNORED_INIT, name) >= 0)
+			continue;
+		if (access('/etc/init.d/' + name, 'x'))
+			push(out, name);
+	}
+	return sort(out);
+}
+
+const methods = {
+	status: {
+		args: { meta: false },
+		call: function(req) {
+			let data = {};
+			const raw = readfile(STATUS_PATH);
+			if (raw) {
+				try { data = json(raw) ?? {}; } catch (e) { data = {}; }
+			}
+			data.running = daemonRunning(data.pid);
+			data.fb_device = findFbDevice() ?? '';
+			data.custom_bg = (stat(CUSTOM_BG)?.size == FRAME_BYTES);
+			if (req.args?.meta) {
+				data.ifaces = listIfaces();
+				data.mounts = listMounts();
+				data.services = listServices();
+			}
+			return data;
+		}
+	},
+
+	frame: {
+		args: { hash: '' },
+		call: function(req) {
+			const fb = findFbDevice();
+			if (!fb)
+				return { ok: false, error: 'framebuffer_unavailable' };
+			const fd = open(fb, 'rb');
+			if (!fd)
+				return { ok: false, error: 'framebuffer_open_failed' };
+			const raw = fd.read(FRAME_BYTES);
+			fd.close();
+			if (!raw || length(raw) != FRAME_BYTES)
+				return { ok: false, error: 'framebuffer_short_read' };
+			const sum = md5(raw);
+			if (req.args?.hash && req.args.hash == sum)
+				return { ok: true, unchanged: true, hash: sum };
+			return {
+				ok: true,
+				width: 160,
+				height: 80,
+				hash: sum,
+				data: b64enc(raw)
+			};
+		}
+	},
+
+	preview: {
+		args: { page: 'auto', seconds: 15 },
+		call: function(req) {
+			const page = req.args?.page ?? 'auto';
+			if (index(ALLOWED_PAGES, page) < 0)
+				return { ok: false, error: 'invalid_page' };
+			let sec = +req.args?.seconds || 15;
+			if (sec < 3) sec = 3;
+			if (sec > 120) sec = 120;
+			signalDaemon(`preview ${page} ${sec}`);
+			return { ok: true, page: page, seconds: sec };
+		}
+	},
+
+	backlight: {
+		args: { action: 'auto', level: 7 },
+		call: function(req) {
+			const action = req.args?.action ?? 'auto';
+			if (index(['on', 'off', 'auto', 'level'], action) < 0)
+				return { ok: false, error: 'invalid_action' };
+			if (action == 'level') {
+				let lv = +req.args?.level || 7;
+				if (lv < 1) lv = 1;
+				if (lv > 10) lv = 10;
+				signalDaemon(`backlight level ${lv}`);
+				return { ok: true, action: action, level: lv };
+			}
+			signalDaemon(`backlight ${action}`);
+			return { ok: true, action: action };
+		}
+	},
+
+	upload_bg: {
+		args: { data: '' },
+		call: function(req) {
+			const b64 = req.args?.data;
+			if (type(b64) != 'string' || length(b64) < 100 || length(b64) > 40000)
+				return { ok: false, error: 'invalid_payload' };
+			const raw = b64dec(b64);
+			if (!raw || length(raw) != FRAME_BYTES)
+				return { ok: false, error: 'invalid_frame_size' };
+			if (!stat(CUSTOM_DIR))
+				mkdir(CUSTOM_DIR, 0o755);
+			const tmp = CUSTOM_BG + '.tmp';
+			if (!writefile(tmp, raw))
+				return { ok: false, error: 'write_failed' };
+			if (!rename(tmp, CUSTOM_BG)) {
+				unlink(tmp);
+				return { ok: false, error: 'rename_failed' };
+			}
+			signalDaemon('reload_bg');
+			return { ok: true, bytes: length(raw) };
+		}
+	},
+
+	clear_bg: {
+		call: function() {
+			unlink(CUSTOM_BG);
+			signalDaemon('reload_bg');
+			return { ok: true };
+		}
+	}
+};
+
+return { 'luci.fine3399_lcd': methods };

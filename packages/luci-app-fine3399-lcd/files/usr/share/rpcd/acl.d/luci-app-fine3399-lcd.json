@@ -1,0 +1,17 @@
+{
+	"luci-app-fine3399-lcd": {
+		"description": "Grant access to Fine3399 LCD display configuration and live framebuffer preview",
+		"read": {
+			"ubus": {
+				"luci.fine3399_lcd": [ "status", "frame" ]
+			},
+			"uci": [ "lcd_display" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.fine3399_lcd": [ "preview", "backlight", "upload_bg", "clear_bg" ]
+			},
+			"uci": [ "lcd_display" ]
+		}
+	}
+}

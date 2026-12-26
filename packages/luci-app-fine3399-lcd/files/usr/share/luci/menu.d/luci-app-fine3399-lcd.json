@@ -1,0 +1,14 @@
+{
+	"admin/system/fine3399-lcd": {
+		"title": "Fine3399 小屏",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "fine3399-lcd/config"
+		},
+		"depends": {
+			"acl": [ "luci-app-fine3399-lcd" ],
+			"uci": { "lcd_display": true }
+		}
+	}
+}

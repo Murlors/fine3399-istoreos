@@ -128,6 +128,7 @@ for sym in \
 	'CONFIG_VERSION_REPO="https://mirrors.cernet.edu.cn/openwrt/releases/%V"' \
 	"CONFIG_PACKAGE_kmod-fine3399-st7735s=y" \
 	"CONFIG_PACKAGE_fine3399-lcd=y" \
+	"CONFIG_PACKAGE_luci-app-fine3399-lcd=y" \
 	"CONFIG_PACKAGE_luci-app-store=y" \
 	"CONFIG_PACKAGE_luci-app-quickstart=y"; do
 	if ! grep -Fxq "$sym" .config; then

@@ -209,6 +209,7 @@ def main() -> int:
         "odhcpd-ipv6only",
         "kmod-fine3399-st7735s",
         "fine3399-lcd",
+        "luci-app-fine3399-lcd",
         "kmod-drm-rockchip",
     )
     summary = {

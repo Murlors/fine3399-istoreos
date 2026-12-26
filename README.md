@@ -20,7 +20,8 @@ board/
   kernel/                   # Linux 6.12 DTS（含 ST7735S / BCM43362 / NVMe）与内核选项增量
 packages/                   # 本地 OpenWrt package feed（仅硬件相关包）
   fine3399-st7735s/         # 原生 KernelPackage：160x80 ST7735S SPI framebuffer 驱动
-  fine3399-lcd/             # 原生 C 状态/动画守护进程 + 默认 RGB565 素材
+  fine3399-lcd/             # 原生 C11 像素仪表盘守护进程（内嵌压缩像素画与 PWM0 调光）
+  luci-app-fine3399-lcd/    # 原生 OpenWrt 25.12 LuCI 管理页（实时显存预览、自定义底图、槽位与定时）
   fine3399-wifi-nvram/      # BCM43362 SDIO NVRAM 与模块配置
 configs/
   fine3399.diffconfig       # 精简配置种子（固定 64M/256M SquashFS 分区、硬件驱动、代理 kmod 与 iStoreOS 基础套件）
@@ -39,7 +40,7 @@ tests/                      # 本地契约与幂等注入测试
 | `eth1` | USB 3.0 RTL8152/RTL8153B → **LAN**（稳定 MAC） |
 | 串口控制台 | `ttyS2`，默认波特率 **`1500000`**（Rockchip / iStoreOS 默认） |
 | LuCI / Web | `uhttpd` 监听 80/443（不预装额外反向代理或管理服务，不默认暴露到 WAN） |
-| 显示输出 | 0.96 寸 ST7735S 小屏默认开启（自定义素材目录 `/etc/fine3399-lcd/` 位于 `p3 overlay`）；同时开启 RK3399 VOP 保留 HDMI 输出能力 |
+| 显示输出 | 0.96 寸 ST7735S 小屏默认开启，支持硬件 PWM0 10 级调光、LuCI 实时画面预览与自定义底图（`/etc/fine3399-lcd/` 位于 `p3 overlay`）；同时开启 RK3399 VOP 保留 HDMI 输出能力 |
 | 第三方用户态应用 | 代理所需内核模块（`kmod-tun` / `kmod-nft-tproxy` / `kmod-nft-socket`）已内置；`OpenClash`、`ddns-go`、`Nginx` / `Nginx UI`、`FRPS` 等按需通过 iStore 商店、`apk` 装进 `p3 overlay` 或跑在 Docker 中，独立更新且 `sysupgrade` 自动保留 |
 
 ## 构建方式
