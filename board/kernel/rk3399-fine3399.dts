@@ -141,9 +141,10 @@
 
 	backlight: backlight {
 		compatible = "pwm-backlight";
-		brightness-levels = <0 36 72 108 144 180 216 255>;
-		default-brightness-level = <5>;
-		pwms = <&pwm0 0 1000000 0>;
+		/* 10-step perceptual gamma curve; active-low LED on GPIO4_C2 (PWM0) at 20 kHz. */
+		brightness-levels = <0 8 18 32 52 78 110 148 192 232 255>;
+		default-brightness-level = <7>;
+		pwms = <&pwm0 0 50000 PWM_POLARITY_INVERTED>;
 	};
 
 	// pwm3
@@ -699,7 +700,7 @@
 		rotate = <90>;
 		dc-gpios = <&gpio4 RK_PD5 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&gpio4 RK_PD1 GPIO_ACTIVE_LOW>;
-		led-gpios = <&gpio4 RK_PC2 GPIO_ACTIVE_LOW>;
+		/* GPIO4_C2 is driven by &backlight (pwm0) for hardware dimming; do not reclaim as led-gpios. */
 		spi-max-frequency = <32000000>;
 		debug = <0>;
 	};
