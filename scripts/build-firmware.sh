@@ -19,7 +19,7 @@ DEFCONFIG_ONLY=0
 SKIP_FAST_FAIL=0
 WITH_IMAGEBUILDER=0
 IB_OUT=""
-BUILD_DATE=$(date -u +%Y%m%d%H)
+BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d%H)
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in
@@ -401,7 +401,7 @@ PY
 
 (
 	cd "$DIST_DIR"
-	sha256sum "$RELEASE_NAME" packages.manifest build-manifest.json > SHA256SUMS
+	sha256sum "$RELEASE_NAME" > SHA256SUMS
 )
 
 echo "==> Build complete: $DIST_DIR/$RELEASE_NAME"

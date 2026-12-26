@@ -263,6 +263,7 @@ class RepoContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             ota_dir = Path(tmp) / "ota"
+            notes_md = ota_dir / "release-notes.md"
             subprocess.run(
                 [
                     "python3",
@@ -271,16 +272,23 @@ class RepoContractTests(unittest.TestCase):
                     str(build_manifest),
                     "--image",
                     str(img_gz),
+                    "--packages-manifest",
+                    str(manifest),
                     "--output-dir",
                     str(ota_dir),
+                    "--release-notes-out",
+                    str(notes_md),
                 ],
                 check=True,
             )
             latest = (ota_dir / "version.latest.v2").read_text(encoding="utf-8")
             index = (ota_dir / "version.index.v2").read_text(encoding="utf-8")
+            notes = notes_md.read_text(encoding="utf-8")
             self.assertIn(img_gz.name, latest)
             self.assertIn("SHA256: ", latest)
             self.assertEqual(index.strip(), "25.12.7-2026122518")
+            self.assertIn("## Fine3399 iStoreOS `25.12.7-2026122518`", notes)
+            self.assertIn("| `fine3399-lcd` | `1.0-r1` |", notes)
 
     def test_mkpatch_formats_unified_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

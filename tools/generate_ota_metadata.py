@@ -39,12 +39,63 @@ def update_index(existing_text: str, version: str, max_entries: int = 10) -> str
     return "\n".join(entries[:max_entries]) + "\n"
 
 
+KEY_PACKAGES = (
+    "kernel",
+    "uhttpd",
+    "dropbear",
+    "kmod-fine3399-st7735s",
+    "fine3399-lcd",
+    "luci-app-fine3399-lcd",
+    "fine3399-wifi-nvram",
+    "libwebsockets-full",
+    "ttyd",
+)
+
+
+def parse_packages_manifest(path: Path) -> dict[str, str]:
+    pkgs: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if " - " in raw:
+            name, ver = raw.split(" - ", 1)
+            pkgs[name.strip()] = ver.strip()
+    return pkgs
+
+
+def render_release_notes(
+    meta: dict[str, object],
+    filename: str,
+    sha256: str,
+    md5: str,
+    packages: dict[str, str],
+) -> str:
+    mode = meta.get("build_mode", "full")
+    commit = str(meta["istoreos_commit"])[:10]
+    lines = [
+        f"## Fine3399 iStoreOS `{meta['version']}`",
+        "",
+        f"- **固件文件**：`{filename}`",
+        f"- **OpenWrt 基线**：`{meta['openwrt_version']}`",
+        f"- **上游质检锚点**：`r4s {meta['anchor_release']}` (`{commit}`)",
+        f"- **构建方式**：`{mode}`",
+        f"- **SHA256**：`{sha256}`",
+        f"- **MD5**：`{md5}`",
+    ]
+    rows = [(k, packages[k]) for k in KEY_PACKAGES if k in packages]
+    if rows:
+        lines.extend(["", "### 关键组件版本", "", "| 软件包 | 版本 |", "| --- | --- |"])
+        for name, ver in rows:
+            lines.append(f"| `{name}` | `{ver}` |")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path, help="Path to dist/build-manifest.json")
     parser.add_argument("--image", required=True, type=Path, help="Path to sysupgrade.img.gz")
     parser.add_argument("--output-dir", required=True, type=Path, help="Output directory for OTA files")
     parser.add_argument("--existing-index", type=Path, default=None, help="Optional previous version.index.v2")
+    parser.add_argument("--packages-manifest", type=Path, default=None, help="Optional dist/packages.manifest")
+    parser.add_argument("--release-notes-out", type=Path, default=None, help="Optional Markdown release notes path")
     parser.add_argument("--notes", default="", help="Optional release notes body")
     args = parser.parse_args()
 
@@ -72,6 +123,18 @@ def main() -> int:
         update_index(existing_index, version),
         encoding="utf-8",
     )
+
+    if args.release_notes_out:
+        pkgs = (
+            parse_packages_manifest(args.packages_manifest)
+            if args.packages_manifest and args.packages_manifest.is_file()
+            else {}
+        )
+        args.release_notes_out.parent.mkdir(parents=True, exist_ok=True)
+        args.release_notes_out.write_text(
+            render_release_notes(meta, filename, sha256, md5, pkgs),
+            encoding="utf-8",
+        )
     return 0
 
 

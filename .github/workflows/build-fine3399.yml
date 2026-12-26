@@ -31,8 +31,8 @@ on:
         required: false
         default: false
         type: boolean
-      publish_ota:
-        description: "Publish firmware & OTA metadata to the 'ota' Release tag"
+      publish_release:
+        description: "After build & verify pass, publish Release (v<ver>-<YYYYMMDDHH>) and update OTA channel (works with full and imagebuilder)"
         required: false
         default: false
         type: boolean
@@ -72,7 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compute ImageBuilder & lock cache keys
+      - name: Compute ImageBuilder, lock cache keys, and unified build stamp
         id: repo_keys
         run: |
           ow_ver=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["anchor"]["openwrt_version"])')
@@ -80,12 +80,25 @@ jobs:
           dl_hash=$(sha256sum upstream.lock.json configs/fine3399.diffconfig | sha256sum | cut -c1-12)
           ib_hash=$(find upstream.lock.json board packages -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-12)
           ib_asset="imagebuilder-fine3399-ubuntu2404-${ow_ver}-${ib_hash}.tar.zst"
+          # Align firmware stamp with tag YYYYMMDDHH when tag-triggered, otherwise Asia/Shanghai YYYYMMDDHH.
+          build_date=$(TZ=Asia/Shanghai date +%Y%m%d%H)
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag_stamp=$(echo "${GITHUB_REF_NAME}" | sed -n 's/^v[^-]*-\([0-9]\{10\}\)$/\1/p')
+            if [ -n "$tag_stamp" ]; then
+              build_date="$tag_stamp"
+            fi
+            release_tag="${GITHUB_REF_NAME}"
+          else
+            release_tag="v${ow_ver}-${build_date}"
+          fi
           echo "ow_ver=$ow_ver" >> "$GITHUB_OUTPUT"
           echo "feeds_hash=$feeds_hash" >> "$GITHUB_OUTPUT"
           echo "dl_hash=$dl_hash" >> "$GITHUB_OUTPUT"
           echo "ib_hash=$ib_hash" >> "$GITHUB_OUTPUT"
           echo "ib_asset=$ib_asset" >> "$GITHUB_OUTPUT"
-          echo "ImageBuilder asset: $ib_asset"
+          echo "build_date=$build_date" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "ImageBuilder asset: $ib_asset | build_date: $build_date | release_tag: $release_tag"
 
       # ── Fast ~2-min ImageBuilder repack path ──────────────────────────────
       - name: Install lightweight tools for ImageBuilder mode
@@ -115,6 +128,7 @@ jobs:
             --ib-tar "/tmp/$ib_asset" \
             --lock upstream.lock.json \
             --dist dist \
+            --build-date "${{ steps.repo_keys.outputs.build_date }}" \
             "${extra_arg[@]}"
           rm -f "/tmp/$ib_asset"
 
@@ -281,6 +295,7 @@ jobs:
             --dist dist \
             --ccache \
             --skip-toolchain \
+            --build-date "${{ steps.repo_keys.outputs.build_date }}" \
             "${scope_args[@]}"
 
       - name: Persist standalone ImageBuilder to imagebuilder-cache Release
@@ -297,6 +312,12 @@ jobs:
             fi
             gh release upload imagebuilder-cache "/tmp/$ib_asset" --clobber
             rm -f "/tmp/$ib_asset"
+            # Keep only the latest standalone ImageBuilder tarball to avoid stale cache buildup.
+            for old in $(gh release view imagebuilder-cache --json assets --jq '.assets[].name' 2>/dev/null || true); do
+              if [ "$old" != "$ib_asset" ]; then
+                gh release delete-asset imagebuilder-cache "$old" -y || true
+              fi
+            done
           fi
 
       # ── Shared artifact upload, verification, cache save, and OTA publish ─
@@ -400,20 +421,14 @@ jobs:
           path: dist/board-check/
           retention-days: 7
 
-      - name: Publish tagged GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
+      - name: Publish formal GitHub Release and update OTA channel
+        if: (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true) && inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
         run: |
-          tag="${GITHUB_REF_NAME}"
-          gh release create "$tag" dist/* \
-            --title "Fine3399 iStoreOS $tag" \
-            --notes-file dist/build-manifest.json \
-            || gh release upload "$tag" dist/* --clobber
-
-      - name: Update native iStoreOS OTA Release channel
-        if: (startsWith(github.ref, 'refs/tags/v') || inputs.publish_ota == true) && inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
-        run: |
+          tag="${{ steps.repo_keys.outputs.release_tag }}"
           img=$(find dist -maxdepth 1 -name '*-fine3399-squashfs-sysupgrade.img.gz' | head -n 1)
+          img_name=$(basename "$img")
           mkdir -p /tmp/ota
+
           existing_arg=""
           if gh release download ota --pattern "version.index.v2" --dir /tmp/ota 2>/dev/null; then
             existing_arg="--existing-index /tmp/ota/version.index.v2"
@@ -422,18 +437,40 @@ jobs:
           python3 tools/generate_ota_metadata.py \
             --manifest dist/build-manifest.json \
             --image "$img" \
+            --packages-manifest dist/packages.manifest \
             --output-dir /tmp/ota \
+            --release-notes-out /tmp/ota/release-notes.md \
             $existing_arg
 
+          # Formal Release: keep only firmware image + SHA256SUMS + clean Markdown notes.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "Fine3399 iStoreOS $tag" --notes-file /tmp/ota/release-notes.md
+            gh release upload "$tag" "$img" dist/SHA256SUMS --clobber
+          else
+            gh release create "$tag" "$img" dist/SHA256SUMS \
+              --target "${GITHUB_SHA}" \
+              --title "Fine3399 iStoreOS $tag" \
+              --notes-file /tmp/ota/release-notes.md
+          fi
+
+          # Native iStoreOS OTA channel (Pre-release): keep strictly the 3 files /bin/ota reads.
           if ! gh release view ota >/dev/null 2>&1; then
             gh release create ota \
               --title "Fine3399 iStoreOS OTA Channel" \
-              --notes "Native iStoreOS OTA feed (version.latest.v2 / version.index.v2)."
+              --notes "Native iStoreOS OTA feed (version.latest.v2 / version.index.v2)." \
+              --prerelease
+          else
+            gh release edit ota --prerelease
           fi
           gh release upload ota \
             "$img" \
             /tmp/ota/version.latest.v2 \
             /tmp/ota/version.index.v2 \
-            dist/build-manifest.json \
-            dist/SHA256SUMS \
             --clobber
+
+          for old in $(gh release view ota --json assets --jq '.assets[].name' 2>/dev/null || true); do
+            case "$old" in
+              "$img_name"|version.latest.v2|version.index.v2) ;;
+              *) gh release delete-asset ota "$old" -y || true ;;
+            esac
+          done

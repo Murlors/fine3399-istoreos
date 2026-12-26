@@ -13,7 +13,7 @@ IB_TAR=""
 WORK_IB="$REPO_DIR/build/imagebuilder"
 DIST_DIR="$REPO_DIR/dist"
 EXTRA_PACKAGES=""
-BUILD_DATE=$(date -u +%Y%m%d%H)
+BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d%H)
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in
@@ -43,11 +43,70 @@ DIST_DIR=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$DIS
 OPENWRT_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["openwrt_version"])' "$LOCK_FILE")
 ISTOREOS_COMMIT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["istoreos"]["commit"])' "$LOCK_FILE")
 ANCHOR_RELEASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["release"])' "$LOCK_FILE")
+SHORT_COMMIT="${ISTOREOS_COMMIT:0:7}"
 
 echo "==> Extracting standalone ImageBuilder: $IB_TAR"
 rm -rf "$WORK_IB"
 mkdir -p "$WORK_IB"
 tar --zstd -xf "$IB_TAR" -C "$WORK_IB" --strip-components=1
+
+# Stage overlay files and stamp DISTRIB_REVISION / BUILD_ID to the current
+# BUILD_DATE so /bin/ota recognizes ImageBuilder-repacked firmware as newer.
+STAGING_FILES="$WORK_IB/.fine3399-files"
+rm -rf "$STAGING_FILES"
+mkdir -p "$STAGING_FILES"
+cp -a "$FILES_DIR/." "$STAGING_FILES/"
+python3 - "$WORK_IB/packages" "$STAGING_FILES" "${BUILD_DATE}-${SHORT_COMMIT}" <<'PY'
+import io
+import re
+import sys
+import tarfile
+import zlib
+from pathlib import Path
+
+pkg_dir, staging_dir, new_rev = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+candidates = sorted(pkg_dir.glob("base-files-*.apk")) + sorted(pkg_dir.glob("base-files_*.ipk"))
+if not candidates:
+    raise SystemExit(0)
+
+raw = candidates[0].read_bytes()
+targets = {"etc/openwrt_release", "etc/os-release"}
+found: dict[str, str] = {}
+
+# OpenWrt 25.12 .apk archives concatenate multiple gzip streams (control + data).
+pos = 0
+while pos < len(raw) and len(found) < len(targets):
+    if raw[pos : pos + 2] != b"\x1f\x8b":
+        break
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        member = dec.decompress(raw[pos:])
+    except zlib.error:
+        break
+    consumed = len(raw) - pos - len(dec.unused_data)
+    if consumed <= 0:
+        break
+    pos += consumed
+    try:
+        with tarfile.open(fileobj=io.BytesIO(member), mode="r:") as tf:
+            for ti in tf.getmembers():
+                name = ti.name.lstrip("./")
+                if name in targets and ti.isfile():
+                    fh = tf.extractfile(ti)
+                    if fh:
+                        found[name] = fh.read().decode("utf-8", errors="replace")
+    except tarfile.TarError:
+        continue
+
+for rel, text in found.items():
+    if rel == "etc/openwrt_release":
+        text = re.sub(r"DISTRIB_REVISION='[^']*'", f"DISTRIB_REVISION='{new_rev}'", text)
+    elif rel == "etc/os-release":
+        text = re.sub(r'BUILD_ID="[^"]*"', f'BUILD_ID="{new_rev}"', text)
+    out = staging_dir / rel
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+PY
 
 # Convert fine3399.diffconfig package selections into ImageBuilder PACKAGES list.
 # Disabled symbols (# CONFIG_PACKAGE_foo is not set) become '-foo' exclusions.
@@ -99,7 +158,7 @@ cd "$WORK_IB"
 make image \
 	PROFILE="rumu3f_fine3399" \
 	PACKAGES="$PACKAGES" \
-	FILES="$FILES_DIR"
+	FILES="$STAGING_FILES"
 
 OUT_DIR="$WORK_IB/bin/targets/rockchip/armv8"
 IMG=$(find "$OUT_DIR" -maxdepth 1 -name '*rumu3f_fine3399-squashfs-sysupgrade.img.gz' | head -n 1)
@@ -149,7 +208,7 @@ PY
 
 (
 	cd "$DIST_DIR"
-	sha256sum "$RELEASE_NAME" packages.manifest build-manifest.json > SHA256SUMS
+	sha256sum "$RELEASE_NAME" > SHA256SUMS
 )
 
 echo "==> ImageBuilder repack complete: $DIST_DIR/$RELEASE_NAME"
