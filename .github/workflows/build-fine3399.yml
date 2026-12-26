@@ -79,7 +79,7 @@ jobs:
           ow_ver=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["anchor"]["openwrt_version"])')
           feeds_hash=$(sha256sum upstream.lock.json | cut -c1-12)
           dl_hash=$(sha256sum upstream.lock.json configs/fine3399.diffconfig | sha256sum | cut -c1-12)
-          ib_hash=$(find upstream.lock.json board packages -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-12)
+          ib_hash=$(find upstream.lock.json board packages scripts/apply.sh -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-12)
           ib_asset="imagebuilder-fine3399-ubuntu2404-${ow_ver}-${ib_hash}.tar.zst"
           # Align firmware stamp with tag YYYYMMDDHH when tag-triggered, otherwise Asia/Shanghai YYYYMMDDHH.
           build_date=$(TZ=Asia/Shanghai date +%Y%m%d%H)
@@ -214,7 +214,7 @@ jobs:
 
       - name: Restore Go build cache (.gocache)
         id: gocache_restore
-        if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && inputs.rebuild_caches != true
+        if: inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'board-only' && inputs.rebuild_caches != true
         uses: actions/cache/restore@v6
         with:
           path: build/istoreos/.gocache
@@ -411,7 +411,7 @@ jobs:
           key: fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
 
       - name: Save Go build cache (.gocache) even on failure
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.cache_state.outputs.gocache_ready == 'true' }}
+        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'board-only' && steps.cache_state.outputs.gocache_ready == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: build/istoreos/.gocache
