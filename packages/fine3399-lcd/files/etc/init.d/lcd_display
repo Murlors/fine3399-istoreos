@@ -4,32 +4,52 @@ START=20
 STOP=15
 USE_PROCD=1
 
+find_fb_device() {
+	local name_file
+	for name_file in /sys/class/graphics/fb*/name; do
+		[ -r "$name_file" ] || continue
+		case "$(cat "$name_file")" in
+			*st7735*|fb_fine3399_st7*)
+				echo "/dev/$(basename "$(dirname "$name_file")")"
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+blank_backlight() {
+	local fb_device="$1"
+	[ -n "$fb_device" ] && [ -w "$fb_device" ] && \
+		dd if=/dev/zero of="$fb_device" bs=25600 count=1 2>/dev/null || true
+	if [ -w /sys/class/backlight/fb_fine3399_st7735s/bl_power ]; then
+		echo 4 > /sys/class/backlight/fb_fine3399_st7735s/bl_power 2>/dev/null || true
+	elif [ -w /sys/class/backlight/backlight/brightness ]; then
+		echo 0 > /sys/class/backlight/backlight/brightness 2>/dev/null || true
+		[ -w /sys/class/backlight/backlight/bl_power ] && \
+			echo 4 > /sys/class/backlight/backlight/bl_power 2>/dev/null || true
+	fi
+}
+
 start_service() {
 	config_load lcd_display
-	local enabled theme_dir page_seconds service_seconds startup_seconds transition_seconds animation_every
+	local enabled
 	config_get_bool enabled main enabled 1
-	[ "$enabled" -eq 1 ] || return 0
-	config_get theme_dir main theme_dir /etc/fine3399-lcd
-	config_get page_seconds main page_seconds 8
-	config_get service_seconds main service_seconds 5
-	config_get startup_seconds main startup_seconds 6
-	config_get transition_seconds main transition_seconds 0.6
-	config_get animation_every main animation_every 3
 
 	modprobe fbtft 2>/dev/null || true
 	modprobe fb_fine3399_st7735s 2>/dev/null || true
 
-	local name_file fb_device
-	for name_file in /sys/class/graphics/fb*/name; do
-		[ -r "$name_file" ] || continue
-		case "$(cat "$name_file")" in
-			*st7735*|fb_fine3399_st7*) fb_device="/dev/$(basename "$(dirname "$name_file")")"; break ;;
-		esac
-	done
+	local fb_device
+	fb_device="$(find_fb_device || true)"
 	[ -n "$fb_device" ] && [ -c "$fb_device" ] || {
 		logger -t lcd_display "ST7735 framebuffer is unavailable"
 		return 0
 	}
+
+	if [ "$enabled" -ne 1 ]; then
+		blank_backlight "$fb_device"
+		return 0
+	fi
 
 	# Detach fbcon when it binds to the ST7735S panel (/dev/fb0) so the console
 	# cursor does not blink over the status UI or race fbtft_deferred_io.
@@ -46,18 +66,38 @@ start_service() {
 
 	procd_open_instance
 	procd_set_param command /usr/bin/fine3399-lcd
-	procd_set_param env \
-		FINE3399_LCD_FB="$fb_device" \
-		FINE3399_LCD_THEME_DIR="$theme_dir" \
-		FINE3399_LCD_PAGE_SECONDS="$page_seconds" \
-		FINE3399_LCD_SERVICE_SECONDS="$service_seconds" \
-		FINE3399_LCD_STARTUP_SECONDS="$startup_seconds" \
-		FINE3399_LCD_TRANSITION_SECONDS="$transition_seconds" \
-		FINE3399_LCD_ANIMATION_EVERY="$animation_every"
+	procd_set_param env FINE3399_LCD_FB="$fb_device"
 	procd_set_param respawn 10 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+reload_service() {
+	config_load lcd_display
+	local enabled pids
+	config_get_bool enabled main enabled 1
+	pids="$(pidof fine3399-lcd 2>/dev/null || true)"
+	if [ "$enabled" -eq 1 ] && [ -n "$pids" ]; then
+		kill -HUP $pids 2>/dev/null || true
+	else
+		stop
+		start
+	fi
+}
+
+shutdown() {
+	config_load lcd_display
+	local enabled shutdown_frame fb_device mode
+	config_get_bool enabled main enabled 1
+	config_get_bool shutdown_frame main shutdown_frame 1
+	stop
+	[ "$enabled" -eq 1 ] && [ "$shutdown_frame" -eq 1 ] || return 0
+	fb_device="$(find_fb_device || true)"
+	[ -n "$fb_device" ] && [ -c "$fb_device" ] || return 0
+	mode="reboot"
+	pidof sysupgrade >/dev/null 2>&1 && mode="upgrade"
+	FINE3399_LCD_FB="$fb_device" /usr/bin/fine3399-lcd --splash "$mode" 2>/dev/null || true
 }
 
 service_triggers() {
