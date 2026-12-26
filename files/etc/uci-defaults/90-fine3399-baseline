@@ -8,11 +8,22 @@ set system.@system[0].timezone='CST-8'
 commit system
 EOF
 
+# Allow Windows NCSI connectivity check (RFC 4193 ULA fd3e:4f5a:5b81::1 by spec)
+# without weakening dnsmasq DNS-rebind protection globally.
+if uci -q show dhcp.@dnsmasq[0] >/dev/null 2>&1; then
+	if ! uci -q get dhcp.@dnsmasq[0].rebind_domain 2>/dev/null | grep -qw 'dns.msftncsi.com'; then
+		uci -q add_list dhcp.@dnsmasq[0].rebind_domain='dns.msftncsi.com'
+		uci -q commit dhcp
+	fi
+fi
+
 # Load BCM43362 SDIO early on first boot so wireless UCI is generated cleanly,
 # while keeping the radio disabled until an encrypted SSID is configured.
+# Wait up to 30s because missing optional clm_blob sysfs fallbacks on first boot
+# can delay phy0 registration by ~15s.
 modprobe brcmfmac feature_disable=0x282000 2>/dev/null || true
 wifi_wait=0
-while [ "$wifi_wait" -lt 10 ] && ! ls /sys/class/ieee80211/phy* >/dev/null 2>&1; do
+while [ "$wifi_wait" -lt 30 ] && ! ls /sys/class/ieee80211/phy* >/dev/null 2>&1; do
 	sleep 1
 	wifi_wait=$((wifi_wait + 1))
 done

@@ -182,6 +182,31 @@ if [ -f "$WORKDIR/feeds.conf" ] && ! grep -q '^src-link fine3399 ' "$WORKDIR/fee
 	echo "src-link fine3399 $REPO_DIR/packages" >> "$WORKDIR/feeds.conf"
 fi
 
+# Disable libwebsockets Secure Streams (which enables Captive Portal Detection
+# probing connectivitycheck.android.com/generate_204 on every route change and
+# spamming ttyd syslog with "CPD already ongoing" / "No internet").
+LWS_MK="$WORKDIR/feeds/packages/libs/libwebsockets/Makefile"
+if [ -f "$LWS_MK" ]; then
+	echo "==> Disabling libwebsockets Secure Streams / CPD in feeds/packages/libs/libwebsockets/Makefile"
+	python3 - "$LWS_MK" <<'PY'
+import sys
+from pathlib import Path
+
+mk_path = Path(sys.argv[1])
+text = mk_path.read_text(encoding="utf-8")
+flag = "CMAKE_OPTIONS += -DLWS_WITH_SECURE_STREAMS=OFF"
+if flag not in text:
+    anchor = "CMAKE_OPTIONS += -DLWS_WITH_ULOOP=ON"
+    if anchor in text:
+        text = text.replace(anchor, anchor + "\n" + flag, 1)
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += flag + "\n"
+    mk_path.write_text(text, encoding="utf-8")
+PY
+fi
+
 echo "==> Syncing runtime overlay files into $WORKDIR/files"
 mkdir -p "$WORKDIR/files"
 cp -a "$REPO_DIR/files/." "$WORKDIR/files/"

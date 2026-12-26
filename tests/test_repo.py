@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -39,23 +40,36 @@ class RepoContractTests(unittest.TestCase):
         lcd_c = (REPO_ROOT / "packages/fine3399-lcd/src/fine3399-lcd.c").read_text(encoding="utf-8")
 
         # Kernel DTS must include upstream rk3399, keep router firewall mode, declare LCD,
-        # and align RK3399 PCIe max-link-speed with Linux 6.12's 2.5 GT/s erratum clamp.
+        # wire PWM0 backlight cleanly without led-gpios pinmux conflict, and align RK3399 PCIe
+        # max-link-speed with Linux 6.12's 2.5 GT/s erratum clamp.
         self.assertIn("#include <rockchip/rk3399.dtsi>", kernel_dts)
         self.assertIn('default-firewall = "router";', kernel_dts)
         self.assertIn('compatible = "fine3399,st7735s";', kernel_dts)
+        self.assertIn("pwms = <&pwm0 0 50000 PWM_POLARITY_INVERTED>;", kernel_dts)
+        self.assertNotIn("led-gpios =", kernel_dts)
         self.assertIn("max-link-speed = <1>;", kernel_dts)
         self.assertNotIn("max-link-speed = <2>;", kernel_dts)
 
         # Avoid duplicate 'gpio-keys' driver conflict with upstream kmod-gpio-button-hotplug.
         self.assertNotIn("kmod-input-gpio-keys", device_mk)
+        self.assertIn("luci-app-fine3399-lcd", device_mk)
+        self.assertIn("CONFIG_PACKAGE_luci-app-fine3399-lcd=y", diffcfg)
 
         # VERSIONOPT / VERSION_REPO require IMAGEOPT=y to survive defconfig.
         self.assertIn("CONFIG_IMAGEOPT=y", diffcfg)
         self.assertIn("CONFIG_VERSIONOPT=y", diffcfg)
         self.assertIn('CONFIG_VERSION_REPO="https://mirrors.cernet.edu.cn/openwrt/releases/%V"', diffcfg)
 
-        # Board-specific Wi-Fi firmware .bin symlink avoids 15s sysfs fallback stall on boot.
+        # Board-specific Wi-Fi firmware .bin symlink avoids sysfs fallback stall on boot,
+        # hardware NVRAM defaults to CN, and first-boot baseline whitelists Windows NCSI.
         self.assertIn("brcmfmac43362-sdio.rockchip,fine3399.bin", wifi_mk)
+        wifi_nvram = (
+            REPO_ROOT / "packages/fine3399-wifi-nvram/files/lib/firmware/brcm/brcmfmac43362-sdio.txt"
+        ).read_text(encoding="utf-8")
+        baseline = (REPO_ROOT / "files/etc/uci-defaults/90-fine3399-baseline").read_text(encoding="utf-8")
+        self.assertIn("ccode=CN", wifi_nvram)
+        self.assertIn("rebind_domain='dns.msftncsi.com'", baseline)
+        self.assertIn('"$wifi_wait" -lt 30', baseline)
 
         # LCD driver registers spi_device_id; init detaches fbcon; rate calc guards counter reset.
         self.assertIn('FBTFT_REGISTER_SPI_DRIVER(DRVNAME, "fine3399", "st7735s", &display);', st7735_c)
@@ -115,6 +129,11 @@ class RepoContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (workdir / "feeds.conf").write_text("src-git packages https://example.com/p.git\n", encoding="utf-8")
+            (workdir / "feeds/packages/libs/libwebsockets").mkdir(parents=True)
+            (workdir / "feeds/packages/libs/libwebsockets/Makefile").write_text(
+                "CMAKE_OPTIONS += -DLWS_WITH_ULOOP=ON\n",
+                encoding="utf-8",
+            )
 
             cmd = [
                 str(REPO_ROOT / "scripts/apply.sh"),
@@ -160,6 +179,8 @@ class RepoContractTests(unittest.TestCase):
             self.assertTrue((workdir / "target/linux/rockchip/dts/rk3399/rk3399-fine3399.dts").is_file())
             self.assertTrue((workdir / "files/etc/board.d/99_fine3399").is_file())
             self.assertTrue((workdir / "files/lib/preinit/79_expand_fine3399_overlay").is_file())
+            lws_mk = (workdir / "feeds/packages/libs/libwebsockets/Makefile").read_text(encoding="utf-8")
+            self.assertEqual(lws_mk.count("-DLWS_WITH_SECURE_STREAMS=OFF"), 1)
 
     def test_upstream_parsers(self) -> None:
         sample_ver = (
@@ -267,6 +288,61 @@ class RepoContractTests(unittest.TestCase):
             src.write_text("line1\nline2\n", encoding="utf-8")
             patch = mkpatch.render_new_file_patch(src, "dir/sample.txt")
             self.assertIn("--- /dev/null\n+++ b/dir/sample.txt\n@@ -0,0 +1,2 @@\n+line1\n+line2\n", patch)
+
+    def test_lcd_daemon_host_compile_and_luci_package_contracts(self) -> None:
+        lcd_src = REPO_ROOT / "packages/fine3399-lcd/src/fine3399-lcd.c"
+        lcd_init = REPO_ROOT / "packages/fine3399-lcd/files/etc/init.d/lcd_display"
+        lcd_uci = REPO_ROOT / "packages/fine3399-lcd/files/etc/config/lcd_display"
+        luci_dir = REPO_ROOT / "packages/luci-app-fine3399-lcd"
+
+        # Legacy 2.3 MB raw rgb565 assets should stay removed in favor of embedded RLE sprites.
+        self.assertFalse((REPO_ROOT / "packages/fine3399-lcd/files/usr").exists())
+        uci_text = lcd_uci.read_text(encoding="utf-8")
+        for section in ("config display 'main'", "config page 'idle'", "config page 'transfer'",
+                        "config page 'hardware'", "config page 'network'"):
+            self.assertIn(section, uci_text)
+        self.assertIn("option palette 'haruka_ice'", uci_text)
+        self.assertNotIn("idle_anim", uci_text)
+
+        subprocess.run(["sh", "-n", str(lcd_init)], check=True)
+
+        cc = shutil.which("cc") or shutil.which("gcc")
+        self.assertIsNotNone(cc, "host C compiler required to verify fine3399-lcd.c")
+        with tempfile.TemporaryDirectory() as tmp:
+            prod_bin = Path(tmp) / "fine3399-lcd"
+            test_bin = Path(tmp) / "fine3399-lcd-test"
+            frames_dir = Path(tmp) / "frames"
+            frames_dir.mkdir()
+            # Verify both lean production build (no host test hooks) and frame-dump test build.
+            subprocess.run(
+                [cc, "-std=gnu17", "-O2", "-Wall", "-Wextra", "-Werror", str(lcd_src), "-o", str(prod_bin)],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    cc, "-std=gnu17", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DFINE3399_LCD_HOST_TEST", str(lcd_src), "-o", str(test_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(test_bin), "--dump-all", str(frames_dir)], check=True)
+            frames = sorted(frames_dir.glob("*.rgb565"))
+            self.assertEqual(len(frames), 15)
+            for frame in frames:
+                self.assertEqual(frame.stat().st_size, 160 * 80 * 2, frame.name)
+
+        menu = json.loads((luci_dir / "files/usr/share/luci/menu.d/luci-app-fine3399-lcd.json").read_text(encoding="utf-8"))
+        acl = json.loads((luci_dir / "files/usr/share/rpcd/acl.d/luci-app-fine3399-lcd.json").read_text(encoding="utf-8"))
+        self.assertIn("admin/system/fine3399-lcd", menu)
+        self.assertIn("luci-app-fine3399-lcd", acl)
+        self.assertIn("luci.fine3399_lcd", acl["luci-app-fine3399-lcd"]["read"]["ubus"])
+        self.assertTrue((luci_dir / "files/usr/share/rpcd/ucode/luci.fine3399_lcd").is_file())
+
+        js_path = luci_dir / "files/www/luci-static/resources/view/fine3399-lcd/config.js"
+        self.assertTrue(js_path.is_file())
+        node = shutil.which("node")
+        if node:
+            subprocess.run([node, "--check", str(js_path)], check=True)
 
 
 if __name__ == "__main__":
