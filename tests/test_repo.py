@@ -180,6 +180,7 @@ class RepoContractTests(unittest.TestCase):
             self.assertTrue((workdir / "files/etc/board.d/99_fine3399").is_file())
             self.assertTrue((workdir / "files/lib/preinit/79_expand_fine3399_overlay").is_file())
             lws_mk = (workdir / "feeds/packages/libs/libwebsockets/Makefile").read_text(encoding="utf-8")
+            self.assertEqual(lws_mk.count("-DLWS_WITH_LHP=OFF"), 1)
             self.assertEqual(lws_mk.count("-DLWS_WITH_SECURE_STREAMS=OFF"), 1)
 
     def test_upstream_parsers(self) -> None:

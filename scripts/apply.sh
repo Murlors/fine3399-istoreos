@@ -185,6 +185,8 @@ fi
 # Disable libwebsockets Secure Streams (which enables Captive Portal Detection
 # probing connectivitycheck.android.com/generate_204 on every route change and
 # spamming ttyd syslog with "CPD already ongoing" / "No internet").
+# LWS_WITH_LHP must also be OFF because libwebsockets 4.4.1's
+# CMakeLists-implied-options.txt forces LWS_WITH_SECURE_STREAMS=1 when LHP is ON.
 LWS_MK="$WORKDIR/feeds/packages/libs/libwebsockets/Makefile"
 if [ -f "$LWS_MK" ]; then
 	echo "==> Disabling libwebsockets Secure Streams / CPD in feeds/packages/libs/libwebsockets/Makefile"
@@ -194,15 +196,20 @@ from pathlib import Path
 
 mk_path = Path(sys.argv[1])
 text = mk_path.read_text(encoding="utf-8")
-flag = "CMAKE_OPTIONS += -DLWS_WITH_SECURE_STREAMS=OFF"
-if flag not in text:
+flags = (
+    "CMAKE_OPTIONS += -DLWS_WITH_LHP=OFF",
+    "CMAKE_OPTIONS += -DLWS_WITH_SECURE_STREAMS=OFF",
+)
+missing = [f for f in flags if f not in text]
+if missing:
+    block = "\n".join(missing)
     anchor = "CMAKE_OPTIONS += -DLWS_WITH_ULOOP=ON"
     if anchor in text:
-        text = text.replace(anchor, anchor + "\n" + flag, 1)
+        text = text.replace(anchor, anchor + "\n" + block, 1)
     else:
         if text and not text.endswith("\n"):
             text += "\n"
-        text += flag + "\n"
+        text += block + "\n"
     mk_path.write_text(text, encoding="utf-8")
 PY
 fi
