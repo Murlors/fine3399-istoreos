@@ -26,6 +26,7 @@ for required in \
 	"$WORKDIR/target/linux/rockchip/modules.mk" \
 	"$WORKDIR/target/linux/rockchip/armv8/config-6.12" \
 	"$WORKDIR/package/boot/uboot-rockchip/Makefile" \
+	"$WORKDIR/target/linux/rockchip/armv8/base-files/lib/board/init.sh" \
 	"$WORKDIR/target/linux/rockchip/armv8/base-files/lib/upgrade/ota.sh"; do
 	[ -f "$required" ] || { echo "Missing expected upstream file: $required" >&2; exit 1; }
 done
@@ -186,6 +187,56 @@ PY
 else
 	echo "==> Skipping OTA URL registration (disabled or empty)"
 fi
+
+echo "==> Registering Fine3399 big-core IRQ affinity and RPS in target/linux/rockchip/armv8/base-files/lib/board/init.sh"
+python3 - "$WORKDIR/target/linux/rockchip/armv8/base-files/lib/board/init.sh" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+init_path = Path(sys.argv[1])
+text = init_path.read_text(encoding="utf-8")
+
+# Pin eth0 (GMAC WAN) to Cortex-A72 CPU4 (0x10) and eth1's xhci-hcd controller
+# (USB3 RTL8152 LAN) to Cortex-A72 CPU5 (0x20), matching upstream NanoPi R4S/R2S
+# while resolving the exact xhci-hcd bus that owns eth1 dynamically.
+arm = (
+    "\trockchip,fine3399|\\\n"
+    "\trumu3f,fine3399)\n"
+    "\t\tset_iface_cpumask 10 \"eth0\"\n"
+    "\t\tlocal xhci_irq=\"\" xhci_dir bus\n"
+    "\t\txhci_dir=\"$(readlink -f /sys/class/net/eth1/device 2>/dev/null | sed -n 's|\\(.*/xhci-hcd\\.[^/]*\\)/.*|\\1|p')\"\n"
+    "\t\tif [ -n \"$xhci_dir\" ]; then\n"
+    "\t\t\tfor bus in \"$xhci_dir\"/usb[0-9]*; do\n"
+    "\t\t\t\t[ -d \"$bus\" ] || continue\n"
+    "\t\t\t\tif grep -Eq \" xhci-hcd:$(basename \"$bus\")\\$\" /proc/interrupts; then\n"
+    "\t\t\t\t\txhci_irq=\"xhci-hcd:$(basename \"$bus\")\"\n"
+    "\t\t\t\t\tbreak\n"
+    "\t\t\t\tfi\n"
+    "\t\t\tdone\n"
+    "\t\tfi\n"
+    "\t\tset_iface_cpumask 20 \"eth1\" \"${xhci_irq:-xhci-hcd:usb[0-9]+}\"\n"
+    "\t\t;;\n"
+)
+
+fn_re = re.compile(
+    r"(board_set_iface_smp_affinity\(\)\s*\{\n.*?)(\tesac\n\})",
+    re.DOTALL,
+)
+m = fn_re.search(text)
+if not m:
+    raise SystemExit("board_set_iface_smp_affinity() not found in lib/board/init.sh")
+
+fn_body = m.group(1)
+existing = re.compile(r"\trockchip,fine3399\|\\\n\trumu3f,fine3399\)\n.*?\t\t;;\n", re.DOTALL)
+if existing.search(fn_body):
+    fn_body = existing.sub(lambda _: arm, fn_body, count=1)
+else:
+    fn_body = fn_body + arm
+
+updated = text[: m.start()] + fn_body + m.group(2) + text[m.end() :]
+init_path.write_text(updated, encoding="utf-8")
+PY
 
 if [ -f "$WORKDIR/feeds.conf" ] && ! grep -q '^src-link fine3399 ' "$WORKDIR/feeds.conf"; then
 	echo "src-link fine3399 $REPO_DIR/packages" >> "$WORKDIR/feeds.conf"

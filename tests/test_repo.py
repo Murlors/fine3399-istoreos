@@ -108,6 +108,7 @@ class RepoContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             workdir = Path(tmp) / "istoreos"
             (workdir / "target/linux/rockchip/image").mkdir(parents=True)
+            (workdir / "target/linux/rockchip/armv8/base-files/lib/board").mkdir(parents=True)
             (workdir / "target/linux/rockchip/armv8/base-files/lib/upgrade").mkdir(parents=True)
             (workdir / "package/boot/uboot-rockchip/patches").mkdir(parents=True)
             (workdir / "tmp/info").mkdir(parents=True)
@@ -140,6 +141,18 @@ class RepoContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (workdir / "tmp/.packageinfo").write_text("stale\n", encoding="utf-8")
+            (workdir / "target/linux/rockchip/armv8/base-files/lib/board/init.sh").write_text(
+                "#!/bin/sh\n"
+                "board_set_iface_smp_affinity() {\n"
+                "\tcase $(board_name) in\n"
+                "\tfriendlyarm,nanopi-r4s)\n"
+                "\t\tset_iface_cpumask 10 \"eth0\"\n"
+                "\t\tset_iface_cpumask 20 \"eth1\"\n"
+                "\t\t;;\n"
+                "\tesac\n"
+                "}\n",
+                encoding="utf-8",
+            )
             (workdir / "target/linux/rockchip/armv8/base-files/lib/upgrade/ota.sh").write_text(
                 "export_ota_url() {\n\tcase \"$board\" in\n\t*)\n\t\treturn 1\n\t\t;;\n\tesac\n}\n",
                 encoding="utf-8",
@@ -195,6 +208,13 @@ class RepoContractTests(unittest.TestCase):
 
             ota = (workdir / "target/linux/rockchip/armv8/base-files/lib/upgrade/ota.sh").read_text(encoding="utf-8")
             self.assertEqual(ota.count('export -n OTA_URL_BASE="https://example.invalid/ota"'), 1)
+
+            board_init_path = workdir / "target/linux/rockchip/armv8/base-files/lib/board/init.sh"
+            board_init = board_init_path.read_text(encoding="utf-8")
+            self.assertEqual(board_init.count("rockchip,fine3399|\\"), 1)
+            self.assertIn('set_iface_cpumask 10 "eth0"', board_init)
+            self.assertIn('set_iface_cpumask 20 "eth1"', board_init)
+            subprocess.run(["sh", "-n", str(board_init_path)], check=True)
 
             patch_text = (workdir / "package/boot/uboot-rockchip/patches/999-add-fine3399.patch").read_text(encoding="utf-8")
             self.assertIn("+++ b/configs/fine3399-rk3399_defconfig", patch_text)
