@@ -214,6 +214,24 @@ if missing:
 PY
 fi
 
+# Upstream istoreos-files writes a legacy fw3 iptables `option extra '-i docker0'`
+# in 99_docker_nat_fw4, which fw4 ignores while warning on every reload.
+DOCKER_NAT_UCI="$WORKDIR/package/istoreos-files/files/etc/uci-defaults/99_docker_nat_fw4"
+if [ -f "$DOCKER_NAT_UCI" ]; then
+	echo "==> Removing unsupported fw3 extra option from package/istoreos-files/.../99_docker_nat_fw4"
+	python3 - "$DOCKER_NAT_UCI" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+uci_path = Path(sys.argv[1])
+text = uci_path.read_text(encoding="utf-8")
+updated = re.sub(r"^[ \t]*set firewall\.docker_nat\.extra='-i docker0'\n", "", text, flags=re.MULTILINE)
+if updated != text:
+    uci_path.write_text(updated, encoding="utf-8")
+PY
+fi
+
 echo "==> Syncing runtime overlay files into $WORKDIR/files"
 mkdir -p "$WORKDIR/files"
 cp -a "$REPO_DIR/files/." "$WORKDIR/files/"

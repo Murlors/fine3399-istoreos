@@ -1,3 +1,0 @@
-#!/bin/sh
-[ -x /etc/init.d/lcd_display ] && /etc/init.d/lcd_display enable
-exit 0

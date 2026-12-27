@@ -1,0 +1,11 @@
+# Disable firmware sysfs user-helper fallback before procd runs kmodloader so
+# optional missing blobs (e.g. BCM43362 .clm_blob) return -ENOENT immediately
+# instead of stalling ~15s on procd's boot hotplug queue.
+# Reversible at runtime via: echo 1 > /proc/sys/kernel/firmware_config/force_sysfs_fallback
+
+disable_fine3399_fw_fallback() {
+	local path="/proc/sys/kernel/firmware_config/force_sysfs_fallback"
+	[ -w "$path" ] && echo 0 > "$path" || true
+}
+
+boot_hook_add preinit_main disable_fine3399_fw_fallback

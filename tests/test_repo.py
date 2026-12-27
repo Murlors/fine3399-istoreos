@@ -69,7 +69,18 @@ class RepoContractTests(unittest.TestCase):
         baseline = (REPO_ROOT / "files/etc/uci-defaults/90-fine3399-baseline").read_text(encoding="utf-8")
         self.assertIn("ccode=CN", wifi_nvram)
         self.assertIn("rebind_domain='dns.msftncsi.com'", baseline)
+        self.assertIn("log_buffer_size='4096'", baseline)
+        self.assertIn("filter_aaaa='0'", baseline)
+        self.assertIn("''|OpenWrt|iStoreOS", baseline)
+        self.assertNotIn("irqbalance", baseline)
+        self.assertNotIn("CONFIG_PACKAGE_irqbalance=y", diffcfg)
+        self.assertFalse((REPO_ROOT / "files/etc/config/samba4").exists())
+        self.assertFalse((REPO_ROOT / "files/etc/uci-defaults/91-fine3399-lcd").exists())
         self.assertIn('"$wifi_wait" -lt 30', baseline)
+        fw_preinit = (
+            REPO_ROOT / "files/lib/preinit/85_fine3399_firmware_fallback"
+        ).read_text(encoding="utf-8")
+        self.assertIn("force_sysfs_fallback", fw_preinit)
 
         # LCD driver registers spi_device_id; init detaches fbcon; rate calc guards counter reset.
         self.assertIn('FBTFT_REGISTER_SPI_DRIVER(DRVNAME, "fine3399", "st7735s", &display);', st7735_c)
@@ -134,6 +145,15 @@ class RepoContractTests(unittest.TestCase):
                 "CMAKE_OPTIONS += -DLWS_WITH_ULOOP=ON\n",
                 encoding="utf-8",
             )
+            (workdir / "package/istoreos-files/files/etc/uci-defaults").mkdir(parents=True)
+            (workdir / "package/istoreos-files/files/etc/uci-defaults/99_docker_nat_fw4").write_text(
+                "#!/bin/sh\nuci -q batch <<-EOF\n"
+                "\tset firewall.docker_nat=nat\n"
+                "\tset firewall.docker_nat.extra='-i docker0'\n"
+                "\tset firewall.docker_nat.src_ip='172.16.0.0/12'\n"
+                "\tcommit firewall\nEOF\nexit 0\n",
+                encoding="utf-8",
+            )
 
             cmd = [
                 str(REPO_ROOT / "scripts/apply.sh"),
@@ -179,9 +199,15 @@ class RepoContractTests(unittest.TestCase):
             self.assertTrue((workdir / "target/linux/rockchip/dts/rk3399/rk3399-fine3399.dts").is_file())
             self.assertTrue((workdir / "files/etc/board.d/99_fine3399").is_file())
             self.assertTrue((workdir / "files/lib/preinit/79_expand_fine3399_overlay").is_file())
+            self.assertTrue((workdir / "files/lib/preinit/85_fine3399_firmware_fallback").is_file())
             lws_mk = (workdir / "feeds/packages/libs/libwebsockets/Makefile").read_text(encoding="utf-8")
             self.assertEqual(lws_mk.count("-DLWS_WITH_LHP=OFF"), 1)
             self.assertEqual(lws_mk.count("-DLWS_WITH_SECURE_STREAMS=OFF"), 1)
+            docker_nat = (
+                workdir / "package/istoreos-files/files/etc/uci-defaults/99_docker_nat_fw4"
+            ).read_text(encoding="utf-8")
+            self.assertNotIn("extra='-i docker0'", docker_nat)
+            self.assertIn("src_ip='172.16.0.0/12'", docker_nat)
 
     def test_upstream_parsers(self) -> None:
         sample_ver = (
