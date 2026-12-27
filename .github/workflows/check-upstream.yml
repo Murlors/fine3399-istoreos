@@ -40,13 +40,20 @@ jobs:
           branch="chore/upstream-${RELEASE}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$branch"
-          git add upstream.lock.json
-          git commit -m "chore(upstream): bump iStoreOS anchor to ${RELEASE}"
-          git push --force-with-lease origin "$branch"
+          git fetch origin "$branch" 2>/dev/null || true
+          if git rev-parse --verify "origin/$branch" >/dev/null 2>&1 && \
+            git diff --quiet "origin/$branch" -- upstream.lock.json; then
+            echo "Remote branch $branch already has the same upstream.lock.json"
+          else
+            git checkout -B "$branch"
+            git add upstream.lock.json
+            git commit -m "chore(upstream): bump iStoreOS anchor to ${RELEASE}"
+            git push --force-with-lease origin "$branch"
+          fi
 
-          if gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
-            echo "PR already open for $branch"
+          pr_num=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')
+          if [ -n "$pr_num" ] && [ "$pr_num" != "null" ]; then
+            echo "PR #$pr_num already open for $branch"
           else
             gh pr create \
               --base main \

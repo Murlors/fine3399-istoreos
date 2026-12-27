@@ -383,48 +383,53 @@ jobs:
           fi
 
       - name: Save locked feeds cache (feeds/)
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.feeds_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.feeds_ready == 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.feeds_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.feeds_ready == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: build/istoreos/feeds
           key: fine3399-feeds-v1-${{ steps.repo_keys.outputs.feeds_hash }}
 
       - name: Save complete source download cache (dl/) even on compile failure
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.dl_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.dl_ready == 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.dl_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.dl_ready == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: build/istoreos/dl
           key: fine3399-dl-v1-${{ steps.repo_keys.outputs.dl_hash }}
 
       - name: Save host packages cache (staging_dir/hostpkg)
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.hostpkg_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.hostpkg_ready == 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.hostpkg_restore.outputs.cache-hit != 'true' && steps.cache_state.outputs.hostpkg_ready == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: build/istoreos/staging_dir/hostpkg
           key: fine3399-hostpkg-v1-ubuntu2404-${{ steps.keys.outputs.tc_hash }}-${{ steps.repo_keys.outputs.feeds_hash }}
 
       - name: Save compiler cache (.ccache) even on failure
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.cache_state.outputs.ccache_ready == 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && steps.cache_state.outputs.ccache_ready == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: build/istoreos/.ccache
           key: fine3399-ccache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
 
       - name: Save Go build cache (.gocache) even on failure
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'board-only' && steps.cache_state.outputs.gocache_ready == 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' && inputs.build_scope != 'board-only' && steps.cache_state.outputs.gocache_ready == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: build/istoreos/.gocache
           key: fine3399-gocache-v1-${{ steps.keys.outputs.tc_hash }}-${{ github.run_id }}
 
       - name: Prune older Actions caches to stay well under 10 GiB cap
-        if: ${{ !cancelled() && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.build_scope != 'defconfig-only' && inputs.build_scope != 'imagebuilder' }}
         run: |
           for prefix in fine3399-dl-v1- fine3399-ccache-v1- fine3399-gocache-v1- fine3399-hostpkg-v1- fine3399-feeds-v1-; do
-            ids=$(gh cache list --key "$prefix" --sort created_at --order desc --limit 20 --json id --jq '.[1:][].id' 2>/dev/null || true)
+            ids=$(gh cache list --ref refs/heads/main --key "$prefix" --sort created_at --order desc --limit 20 --json id --jq '.[1:][].id' 2>/dev/null || true)
             for cid in $ids; do
               gh cache delete "$cid" || true
             done
+          done
+          # Drop any isolated tag-scoped caches that neither main nor future tags can read.
+          tag_ids=$(gh cache list --limit 50 --json id,ref --jq '.[] | select(.ref | startswith("refs/tags/")) | .id' 2>/dev/null || true)
+          for cid in $tag_ids; do
+            gh cache delete "$cid" || true
           done
 
       - name: Upload failure build logs for fast diagnosis
@@ -451,7 +456,7 @@ jobs:
         if: (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true) && inputs.build_scope != 'board-only' && inputs.build_scope != 'defconfig-only'
         run: |
           tag="${{ steps.repo_keys.outputs.release_tag }}"
-          img=$(find dist -maxdepth 1 -name '*-fine3399-squashfs-sysupgrade.img.gz' | head -n 1)
+          img=$(find dist -maxdepth 1 -name '*-fine3399-squashfs-sysupgrade.img.gz' | head -n 1 || true)
           img_name=$(basename "$img")
           mkdir -p /tmp/ota
 
