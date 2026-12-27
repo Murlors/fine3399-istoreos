@@ -94,6 +94,16 @@ class RepoContractTests(unittest.TestCase):
         # SARADC stays modular (kmod-iio-rockchip-saradc) to avoid .ko packaging conflicts.
         self.assertNotIn("CONFIG_ROCKCHIP_SARADC=y", kcfg)
 
+        # Consolidated GMAC TX timeout fix + ethtool empty-tail fragment counters.
+        stmmac_patch = (
+            REPO_ROOT / "board/kernel/patches/951-net-stmmac-skip-empty-trailing-tx-frags.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("!skb_frag_size(&skb_shinfo(skb)->frags[nfrags - 1])", stmmac_patch)
+        self.assertIn("tx_empty_tail_pkts", stmmac_patch)
+        self.assertIn("tx_empty_tail_frags", stmmac_patch)
+        self.assertIn("u64_stats_inc(&txq_stats->q.tx_empty_tail_pkts)", stmmac_patch)
+        self.assertIn("u64_stats_add(&txq_stats->q.tx_empty_tail_frags", stmmac_patch)
+
     def test_apply_script_is_idempotent_on_mock_istoreos_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             workdir = Path(tmp) / "istoreos"
@@ -192,6 +202,9 @@ class RepoContractTests(unittest.TestCase):
             self.assertIn("+++ b/arch/arm/dts/rk3399-fine3399-u-boot.dtsi", patch_text)
 
             self.assertTrue((workdir / "target/linux/rockchip/dts/rk3399/rk3399-fine3399.dts").is_file())
+            self.assertTrue(
+                (workdir / "target/linux/rockchip/patches-6.12/951-net-stmmac-skip-empty-trailing-tx-frags.patch").is_file()
+            )
             self.assertTrue((workdir / "files/etc/board.d/99_fine3399").is_file())
             self.assertTrue((workdir / "files/lib/preinit/79_expand_fine3399_overlay").is_file())
             self.assertTrue((workdir / "files/lib/preinit/85_fine3399_firmware_fallback").is_file())

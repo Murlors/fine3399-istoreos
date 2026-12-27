@@ -75,6 +75,15 @@ mkdir -p "$WORKDIR/target/linux/rockchip/dts/rk3399"
 cp "$REPO_DIR/board/kernel/rk3399-fine3399.dts" \
 	"$WORKDIR/target/linux/rockchip/dts/rk3399/rk3399-fine3399.dts"
 
+if [ -d "$REPO_DIR/board/kernel/patches" ]; then
+	echo "==> Installing Fine3399 Linux 6.12 kernel patches into target/linux/rockchip/patches-6.12/"
+	mkdir -p "$WORKDIR/target/linux/rockchip/patches-6.12"
+	for patch_file in "$REPO_DIR/board/kernel/patches/"*.patch; do
+		[ -f "$patch_file" ] || continue
+		cp "$patch_file" "$WORKDIR/target/linux/rockchip/patches-6.12/"
+	done
+fi
+
 echo "==> Merging kernel config additions into target/linux/rockchip/armv8/config-6.12"
 python3 - "$WORKDIR/target/linux/rockchip/armv8/config-6.12" "$REPO_DIR/board/kernel/config-6.12.append" <<'PY'
 import re

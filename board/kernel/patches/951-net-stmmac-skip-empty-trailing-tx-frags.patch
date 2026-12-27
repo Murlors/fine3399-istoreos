@@ -1,0 +1,89 @@
+From: sofent <hengzhen@echooo.xyz>
+Subject: [PATCH] net: stmmac: skip empty trailing TX fragments and expose ethtool stats
+
+On Rockchip DWMAC1000 (NanoPi R2S / Fine3399), the TX DMA can stall on a
+zero-length final descriptor. The TX FIFO still contains data, but the
+frame does not complete and NETDEV WATCHDOG resets the adapter.
+
+Trim empty trailing fragments from the local descriptor count before
+allocating ring entries so the existing TX path marks the last
+data-bearing descriptor as the frame end, including the linear-only case,
+while leaving the skb fragment list intact for normal release.
+
+Also track hits with two 64-bit per-TX-queue u64_stats_t counters
+(tx_empty_tail_pkts and tx_empty_tail_frags) updated inside the existing
+txq_stats->q_syncp section after ring-space checks (avoiding double
+counting on NETDEV_TX_BUSY retries) and exposed via ethtool -S.
+
+Origin: https://github.com/istoreos/istoreos/pull/3085
+Signed-off-by: sofent <hengzhen@echooo.xyz>
+Signed-off-by: Murlors <murlors@foxmail.com>
+
+--- a/drivers/net/ethernet/stmicro/stmmac/common.h
++++ b/drivers/net/ethernet/stmicro/stmmac/common.h
+@@ -65,6 +65,8 @@ struct stmmac_q_tx_stats {
+ 	u64_stats_t tx_set_ic_bit;
+ 	u64_stats_t tx_tso_frames;
+ 	u64_stats_t tx_tso_nfrags;
++	u64_stats_t tx_empty_tail_pkts;
++	u64_stats_t tx_empty_tail_frags;
+ };
+ 
+ struct stmmac_napi_tx_stats {
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.c
+@@ -177,6 +177,8 @@ static const char stmmac_qstats_string[]
+ 	"tx_set_ic_bit",
+ 	"tx_tso_frames",
+ 	"tx_tso_nfrags",
++	"tx_empty_tail_pkts",
++	"tx_empty_tail_frags",
+ 	"normal_irq_n",
+ 	"napi_poll",
+ };
+@@ -716,6 +718,8 @@ static void stmmac_get_ethtool_stats(str
+ 			u64_stats_read(&napi_snapshot.tx_set_ic_bit);
+ 		data[j++] += u64_stats_read(&q_snapshot.tx_tso_frames);
+ 		data[j++] += u64_stats_read(&q_snapshot.tx_tso_nfrags);
++		data[j++] += u64_stats_read(&q_snapshot.tx_empty_tail_pkts);
++		data[j++] += u64_stats_read(&q_snapshot.tx_empty_tail_frags);
+ 		napi_poll += u64_stats_read(&napi_snapshot.poll);
+ 	}
+ 	normal_irq_n += priv->xstats.rx_early_irq;
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+@@ -4549,6 +4549,7 @@ static netdev_tx_t stmmac_xmit(struct sk
+ 	unsigned int first_entry, tx_packets, enh_desc;
+ 	struct stmmac_priv *priv = netdev_priv(dev);
+ 	unsigned int nopaged_len = skb_headlen(skb);
++	unsigned int empty_tail_frags = 0;
+ 	int i, csum_insertion = 0, is_jumbo = 0;
+ 	u32 queue = skb_get_queue_mapping(skb);
+ 	int nfrags = skb_shinfo(skb)->nr_frags;
+@@ -4584,6 +4585,14 @@ static netdev_tx_t stmmac_xmit(struct sk
+ 		goto max_sdu_err;
+ 	}
+ 
++	/* A zero-length final segment cannot complete on DWMAC1000.
++	 * Keep the skb's fragment references intact for normal skb release.
++	 */
++	while (nfrags && !skb_frag_size(&skb_shinfo(skb)->frags[nfrags - 1])) {
++		nfrags--;
++		empty_tail_frags++;
++	}
++
+ 	if (unlikely(stmmac_tx_avail(priv, queue) < nfrags + 1)) {
+ 		if (!netif_tx_queue_stopped(netdev_get_tx_queue(dev, queue))) {
+ 			netif_tx_stop_queue(netdev_get_tx_queue(priv->dev,
+@@ -4742,6 +4751,11 @@ static netdev_tx_t stmmac_xmit(struct sk
+ 	u64_stats_add(&txq_stats->q.tx_bytes, skb->len);
+ 	if (set_ic)
+ 		u64_stats_inc(&txq_stats->q.tx_set_ic_bit);
++	if (unlikely(empty_tail_frags)) {
++		u64_stats_inc(&txq_stats->q.tx_empty_tail_pkts);
++		u64_stats_add(&txq_stats->q.tx_empty_tail_frags,
++			      empty_tail_frags);
++	}
+ 	u64_stats_update_end(&txq_stats->q_syncp);
+ 
+ 	if (priv->sarc_type)

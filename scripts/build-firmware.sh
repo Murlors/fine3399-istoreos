@@ -300,6 +300,14 @@ if [ "$BOARD_ONLY" -eq 1 ] || [ "$SKIP_FAST_FAIL" -eq 0 ]; then
 		echo "RK3399 vop_platform_driver missing from compiled rockchipdrm.ko: $DRM_KO" >&2
 		exit 1
 	fi
+	STMMAC_OBJ=$(find "$WORKDIR/build_dir" -maxdepth 9 -path '*/linux-rockchip_armv8/linux-*/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.o' | head -n 1 || true)
+	[ -f "$STMMAC_OBJ" ] || { echo "Compiled stmmac_ethtool.o not found under $WORKDIR/build_dir" >&2; exit 1; }
+	for stat_name in tx_empty_tail_pkts tx_empty_tail_frags; do
+		if ! strings "$STMMAC_OBJ" | grep -Fq "$stat_name"; then
+			echo "Expected stmmac ethtool stat '$stat_name' missing from $STMMAC_OBJ" >&2
+			exit 1
+		fi
+	done
 
 	run_make "Board stage 2/3: RK3399 TF-A and U-Boot 2025.10" \
 		package/boot/arm-trusted-firmware-rockchip/compile \
