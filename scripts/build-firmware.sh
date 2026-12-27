@@ -296,14 +296,14 @@ if [ "$BOARD_ONLY" -eq 1 ] || [ "$SKIP_FAST_FAIL" -eq 0 ]; then
 		echo "CONFIG_ROCKCHIP_VOP=y missing from compiled kernel config: $LINUX_CFG" >&2
 		exit 1
 	fi
-	if ! strings "$DRM_KO" | grep -Fq 'vop_platform_driver'; then
+	if ! LC_ALL=C grep -aFq 'vop_platform_driver' "$DRM_KO"; then
 		echo "RK3399 vop_platform_driver missing from compiled rockchipdrm.ko: $DRM_KO" >&2
 		exit 1
 	fi
 	STMMAC_OBJ=$(find "$WORKDIR/build_dir" -maxdepth 9 -path '*/linux-rockchip_armv8/linux-*/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.o' | head -n 1 || true)
 	[ -f "$STMMAC_OBJ" ] || { echo "Compiled stmmac_ethtool.o not found under $WORKDIR/build_dir" >&2; exit 1; }
 	for stat_name in tx_empty_tail_pkts tx_empty_tail_frags; do
-		if ! strings "$STMMAC_OBJ" | grep -Fq "$stat_name"; then
+		if ! LC_ALL=C grep -aFq "$stat_name" "$STMMAC_OBJ"; then
 			echo "Expected stmmac ethtool stat '$stat_name' missing from $STMMAC_OBJ" >&2
 			exit 1
 		fi
@@ -352,8 +352,8 @@ if [ -d build_dir/hostpkg ] && [ -d staging_dir/hostpkg/stamp ]; then
 fi
 
 OUT_DIR="$WORKDIR/bin/targets/rockchip/armv8"
-IMG=$(find "$OUT_DIR" -maxdepth 1 -name '*rumu3f_fine3399-squashfs-sysupgrade.img.gz' | head -n 1)
-MANIFEST=$(find "$OUT_DIR" -maxdepth 1 -name '*.manifest' | head -n 1)
+IMG=$(find "$OUT_DIR" -maxdepth 1 -name '*rumu3f_fine3399-squashfs-sysupgrade.img.gz' | head -n 1 || true)
+MANIFEST=$(find "$OUT_DIR" -maxdepth 1 -name '*.manifest' | head -n 1 || true)
 DTB=$(find "$WORKDIR/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8" -maxdepth 2 -name 'image-rk3399-fine3399.dtb' | head -n 1 || true)
 
 [ -s "$IMG" ] || { echo "Expected Fine3399 sysupgrade image not found in $OUT_DIR" >&2; exit 1; }

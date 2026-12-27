@@ -161,8 +161,8 @@ make image \
 	FILES="$STAGING_FILES"
 
 OUT_DIR="$WORK_IB/bin/targets/rockchip/armv8"
-IMG=$(find "$OUT_DIR" -maxdepth 1 -name '*rumu3f_fine3399-squashfs-sysupgrade.img.gz' | head -n 1)
-MANIFEST=$(find "$OUT_DIR" -maxdepth 1 -name '*.manifest' | head -n 1)
+IMG=$(find "$OUT_DIR" -maxdepth 1 -name '*rumu3f_fine3399-squashfs-sysupgrade.img.gz' | head -n 1 || true)
+MANIFEST=$(find "$OUT_DIR" -maxdepth 1 -name '*.manifest' | head -n 1 || true)
 DTB=$(find "$WORK_IB/build_dir" -maxdepth 4 -name 'image-rk3399-fine3399.dtb' | head -n 1 || true)
 
 [ -s "$IMG" ] || { echo "Expected Fine3399 sysupgrade image not found in $OUT_DIR" >&2; exit 1; }
