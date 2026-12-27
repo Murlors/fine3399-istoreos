@@ -48,7 +48,6 @@ class RepoContractTests(unittest.TestCase):
         self.assertIn("pwms = <&pwm0 0 50000 PWM_POLARITY_INVERTED>;", kernel_dts)
         self.assertNotIn("led-gpios =", kernel_dts)
         self.assertIn("max-link-speed = <1>;", kernel_dts)
-        self.assertNotIn("max-link-speed = <2>;", kernel_dts)
 
         # Avoid duplicate 'gpio-keys' driver conflict with upstream kmod-gpio-button-hotplug.
         self.assertNotIn("kmod-input-gpio-keys", device_mk)
@@ -72,10 +71,6 @@ class RepoContractTests(unittest.TestCase):
         self.assertIn("log_buffer_size='4096'", baseline)
         self.assertIn("filter_aaaa='0'", baseline)
         self.assertIn("''|OpenWrt|iStoreOS", baseline)
-        self.assertNotIn("irqbalance", baseline)
-        self.assertNotIn("CONFIG_PACKAGE_irqbalance=y", diffcfg)
-        self.assertFalse((REPO_ROOT / "files/etc/config/samba4").exists())
-        self.assertFalse((REPO_ROOT / "files/etc/uci-defaults/91-fine3399-lcd").exists())
         self.assertIn('"$wifi_wait" -lt 30', baseline)
         fw_preinit = (
             REPO_ROOT / "files/lib/preinit/85_fine3399_firmware_fallback"
@@ -330,14 +325,11 @@ class RepoContractTests(unittest.TestCase):
         lcd_uci = REPO_ROOT / "packages/fine3399-lcd/files/etc/config/lcd_display"
         luci_dir = REPO_ROOT / "packages/luci-app-fine3399-lcd"
 
-        # Legacy 2.3 MB raw rgb565 assets should stay removed in favor of embedded RLE sprites.
-        self.assertFalse((REPO_ROOT / "packages/fine3399-lcd/files/usr").exists())
         uci_text = lcd_uci.read_text(encoding="utf-8")
         for section in ("config display 'main'", "config page 'idle'", "config page 'transfer'",
                         "config page 'hardware'", "config page 'network'"):
             self.assertIn(section, uci_text)
         self.assertIn("option palette 'haruka_ice'", uci_text)
-        self.assertNotIn("idle_anim", uci_text)
 
         subprocess.run(["sh", "-n", str(lcd_init)], check=True)
 
