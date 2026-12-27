@@ -58,7 +58,6 @@ _Static_assert(SPRITE_HARUKA_ROOM_W == WIDTH && SPRITE_HARUKA_ROOM_H == HEIGHT,
 #define BOOTED_MARKER "/tmp/run/fine3399-lcd.booted"
 
 #define PWM_BL_DIR "/sys/class/backlight/backlight"
-#define GPIO_BL_PATH "/sys/class/backlight/fb_fine3399_st7735s/bl_power"
 
 #define RGB(r, g, b) ((uint16_t)((((r) & 0xf8) << 8) | (((g) & 0xfc) << 3) | ((b) >> 3)))
 
@@ -823,8 +822,6 @@ static int write_int_file(const char *path, int val)
 static int backlight_has_pwm(void)
 {
 	int max_b = 0;
-	if (access(GPIO_BL_PATH, W_OK) == 0)
-		return 0;
 	return read_int_file(PWM_BL_DIR "/max_brightness", &max_b) == 0 && max_b > 0;
 }
 
@@ -843,8 +840,6 @@ static void set_backlight_level(struct runtime_state *rt, int level_0_10)
 		if (level_0_10 > 0 && hw < 1) hw = 1;
 		write_int_file(PWM_BL_DIR "/brightness", hw);
 		write_int_file(PWM_BL_DIR "/bl_power", level_0_10 == 0 ? 4 : 0);
-	} else if (access(GPIO_BL_PATH, W_OK) == 0) {
-		write_int_file(GPIO_BL_PATH, level_0_10 == 0 ? 4 : 0);
 	}
 }
 

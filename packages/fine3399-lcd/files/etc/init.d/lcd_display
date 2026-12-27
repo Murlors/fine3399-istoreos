@@ -22,9 +22,7 @@ blank_backlight() {
 	local fb_device="$1"
 	[ -n "$fb_device" ] && [ -w "$fb_device" ] && \
 		dd if=/dev/zero of="$fb_device" bs=25600 count=1 2>/dev/null || true
-	if [ -w /sys/class/backlight/fb_fine3399_st7735s/bl_power ]; then
-		echo 4 > /sys/class/backlight/fb_fine3399_st7735s/bl_power 2>/dev/null || true
-	elif [ -w /sys/class/backlight/backlight/brightness ]; then
+	if [ -w /sys/class/backlight/backlight/brightness ]; then
 		echo 0 > /sys/class/backlight/backlight/brightness 2>/dev/null || true
 		[ -w /sys/class/backlight/backlight/bl_power ] && \
 			echo 4 > /sys/class/backlight/backlight/bl_power 2>/dev/null || true
