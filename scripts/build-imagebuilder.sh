@@ -50,63 +50,84 @@ rm -rf "$WORK_IB"
 mkdir -p "$WORK_IB"
 tar --zstd -xf "$IB_TAR" -C "$WORK_IB" --strip-components=1
 
-# Stage overlay files and stamp DISTRIB_REVISION / BUILD_ID to the current
+# Stage overlay files and stamp OpenWrt/iStoreOS release metadata to the current
 # BUILD_DATE so /bin/ota recognizes ImageBuilder-repacked firmware as newer.
+# OpenWrt 25.12 packages use apk v3 ADB format, so extract base-files via the
+# ImageBuilder's bundled host apk binary instead of assuming gzip streams.
+NEW_REV="${BUILD_DATE}-${SHORT_COMMIT}"
 STAGING_FILES="$WORK_IB/.fine3399-files"
-rm -rf "$STAGING_FILES"
-mkdir -p "$STAGING_FILES"
+BASE_EXTRACT="$WORK_IB/.fine3399-base-files"
+rm -rf "$STAGING_FILES" "$BASE_EXTRACT"
+mkdir -p "$STAGING_FILES" "$BASE_EXTRACT"
 cp -a "$FILES_DIR/." "$STAGING_FILES/"
-python3 - "$WORK_IB/packages" "$STAGING_FILES" "${BUILD_DATE}-${SHORT_COMMIT}" <<'PY'
-import io
+
+BASE_FILES_PKG=$(find "$WORK_IB/packages" -type f \( -name 'base-files-*.apk' -o -name 'base-files_*.ipk' \) | LC_ALL=C sort | head -n 1 || true)
+[ -n "$BASE_FILES_PKG" ] || { echo "Missing base-files package in $WORK_IB/packages" >&2; exit 1; }
+
+APK_BIN="$WORK_IB/staging_dir/host/bin/apk"
+case "$BASE_FILES_PKG" in
+	*.apk)
+		[ -x "$APK_BIN" ] || { echo "Missing bundled host apk binary: $APK_BIN" >&2; exit 1; }
+		"$APK_BIN" extract --allow-untrusted --no-chown --destination "$BASE_EXTRACT" "$BASE_FILES_PKG"
+		;;
+	*.ipk)
+		tar -xzf "$BASE_FILES_PKG" -C "$BASE_EXTRACT" ./data.tar.gz && tar -xzf "$BASE_EXTRACT/data.tar.gz" -C "$BASE_EXTRACT"
+		;;
+esac
+
+python3 - "$BASE_EXTRACT" "$STAGING_FILES" "$NEW_REV" <<'PY'
 import re
 import sys
-import tarfile
-import zlib
 from pathlib import Path
 
-pkg_dir, staging_dir, new_rev = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-candidates = sorted(pkg_dir.glob("base-files-*.apk")) + sorted(pkg_dir.glob("base-files_*.ipk"))
-if not candidates:
-    raise SystemExit(0)
+base_dir, staging_dir, new_rev = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+release_path = base_dir / "etc/openwrt_release"
+if not release_path.is_file():
+    raise SystemExit(f"Extracted base-files missing etc/openwrt_release under {base_dir}")
 
-raw = candidates[0].read_bytes()
-targets = {"etc/openwrt_release", "etc/os-release"}
-found: dict[str, str] = {}
+release_text = release_path.read_text(encoding="utf-8", errors="replace")
+m_rev = re.search(r"DISTRIB_REVISION='([^']*)'", release_text)
+if not m_rev:
+    raise SystemExit("Unable to locate DISTRIB_REVISION in extracted etc/openwrt_release")
+old_rev = m_rev.group(1)
 
-# OpenWrt 25.12 .apk archives concatenate multiple gzip streams (control + data).
-pos = 0
-while pos < len(raw) and len(found) < len(targets):
-    if raw[pos : pos + 2] != b"\x1f\x8b":
-        break
-    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    try:
-        member = dec.decompress(raw[pos:])
-    except zlib.error:
-        break
-    consumed = len(raw) - pos - len(dec.unused_data)
-    if consumed <= 0:
-        break
-    pos += consumed
-    try:
-        with tarfile.open(fileobj=io.BytesIO(member), mode="r:") as tf:
-            for ti in tf.getmembers():
-                name = ti.name.lstrip("./")
-                if name in targets and ti.isfile():
-                    fh = tf.extractfile(ti)
-                    if fh:
-                        found[name] = fh.read().decode("utf-8", errors="replace")
-    except tarfile.TarError:
-        continue
+release_text = re.sub(r"DISTRIB_REVISION='[^']*'", f"DISTRIB_REVISION='{new_rev}'", release_text, count=1)
+if old_rev:
+    release_text = re.sub(
+        r"(DISTRIB_DESCRIPTION='[^']*)" + re.escape(old_rev) + r"([^']*')",
+        rf"\g<1>{new_rev}\g<2>",
+        release_text,
+        count=1,
+    )
+if f"DISTRIB_REVISION='{new_rev}'" not in release_text:
+    raise SystemExit(f"Failed to stamp DISTRIB_REVISION='{new_rev}' in etc/openwrt_release")
 
-for rel, text in found.items():
-    if rel == "etc/openwrt_release":
-        text = re.sub(r"DISTRIB_REVISION='[^']*'", f"DISTRIB_REVISION='{new_rev}'", text)
-    elif rel == "etc/os-release":
-        text = re.sub(r'BUILD_ID="[^"]*"', f'BUILD_ID="{new_rev}"', text)
-    out = staging_dir / rel
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(text, encoding="utf-8")
+out_release = staging_dir / "etc/openwrt_release"
+out_release.parent.mkdir(parents=True, exist_ok=True)
+out_release.write_text(release_text, encoding="utf-8")
+
+# Preserve /etc/os-release -> ../usr/lib/os-release symlink by updating the target file.
+os_rel_rel = "usr/lib/os-release" if (base_dir / "usr/lib/os-release").is_file() else "etc/os-release"
+os_rel_src = base_dir / os_rel_rel
+if os_rel_src.is_file():
+    os_text = os_rel_src.read_text(encoding="utf-8", errors="replace")
+    os_text = re.sub(r'BUILD_ID="[^"]*"', f'BUILD_ID="{new_rev}"', os_text, count=1)
+    if old_rev:
+        os_text = re.sub(
+            r'(OPENWRT_RELEASE="[^"]*)' + re.escape(old_rev) + r'([^"]*")',
+            rf'\g<1>{new_rev}\g<2>',
+            os_text,
+            count=1,
+        )
+    out_os = staging_dir / os_rel_rel
+    out_os.parent.mkdir(parents=True, exist_ok=True)
+    out_os.write_text(os_text, encoding="utf-8")
+
+out_ver = staging_dir / "etc/openwrt_version"
+out_ver.parent.mkdir(parents=True, exist_ok=True)
+out_ver.write_text(f"{new_rev}\n", encoding="utf-8")
 PY
+rm -rf "$BASE_EXTRACT"
 
 # Convert fine3399.diffconfig package selections into ImageBuilder PACKAGES list.
 # Disabled symbols (# CONFIG_PACKAGE_foo is not set) become '-foo' exclusions.
@@ -159,6 +180,12 @@ make image \
 	PROFILE="rumu3f_fine3399" \
 	PACKAGES="$PACKAGES" \
 	FILES="$STAGING_FILES"
+
+ROOTFS_RELEASE=$(find "$WORK_IB/build_dir" -maxdepth 4 -path '*/root-*/etc/openwrt_release' | head -n 1 || true)
+if [ -z "$ROOTFS_RELEASE" ] || ! grep -Fq "DISTRIB_REVISION='${NEW_REV}'" "$ROOTFS_RELEASE"; then
+	echo "ImageBuilder rootfs DISTRIB_REVISION was not stamped to ${NEW_REV}" >&2
+	exit 1
+fi
 
 OUT_DIR="$WORK_IB/bin/targets/rockchip/armv8"
 IMG=$(find "$OUT_DIR" -maxdepth 1 -name '*rumu3f_fine3399-squashfs-sysupgrade.img.gz' | head -n 1 || true)

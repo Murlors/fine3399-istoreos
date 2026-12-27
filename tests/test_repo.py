@@ -325,6 +325,98 @@ class RepoContractTests(unittest.TestCase):
             self.assertIn("## Fine3399 iStoreOS `25.12.7-2026122518`", notes)
             self.assertIn("| `fine3399-lcd` | `1.0-r1` |", notes)
 
+    def test_build_imagebuilder_stamps_release_metadata(self) -> None:
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required for mock ImageBuilder tarball test")
+        lock = json.loads((REPO_ROOT / "upstream.lock.json").read_text(encoding="utf-8"))
+        short_commit = lock["istoreos"]["commit"][:7]
+        old_rev = f"2026122719-{short_commit}"
+        new_date = "2026122721"
+        new_rev = f"{new_date}-{short_commit}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ib_src = tmp_path / "ib-src"
+            (ib_src / "packages").mkdir(parents=True)
+            (ib_src / "staging_dir/host/bin").mkdir(parents=True)
+            # Simulate an apk v3 binary file (non-gzip magic) to ensure host apk extract is used.
+            (ib_src / "packages/base-files-1~db43fe3.apk").write_bytes(b"ADBc\x00mock-apk-v3")
+
+            fake_apk = ib_src / "staging_dir/host/bin/apk"
+            fake_apk.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                'dest=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    --destination) dest="$2"; shift 2 ;;\n'
+                '    *) shift ;;\n'
+                "  esac\n"
+                "done\n"
+                'mkdir -p "$dest/etc" "$dest/usr/lib"\n'
+                "cat > \"$dest/etc/openwrt_release\" <<'EOF'\n"
+                "DISTRIB_ID='iStoreOS'\n"
+                "DISTRIB_RELEASE='25.12.7'\n"
+                f"DISTRIB_REVISION='{old_rev}'\n"
+                f"DISTRIB_DESCRIPTION='iStoreOS 25.12.7 {old_rev}'\n"
+                "EOF\n"
+                "cat > \"$dest/usr/lib/os-release\" <<'EOF'\n"
+                'NAME="iStoreOS"\n'
+                f'BUILD_ID="{old_rev}"\n'
+                f'OPENWRT_RELEASE="iStoreOS 25.12.7 {old_rev}"\n'
+                "EOF\n"
+                f"printf '%s\\n' '{old_rev}' > \"$dest/etc/openwrt_version\"\n",
+                encoding="utf-8",
+            )
+            fake_apk.chmod(0o755)
+
+            (ib_src / "Makefile").write_text(
+                "image:\n"
+                "\tmkdir -p build_dir/target-aarch64_generic_musl/root-rockchip/etc \\\n"
+                "\t         build_dir/target-aarch64_generic_musl/root-rockchip/usr/lib \\\n"
+                "\t         bin/targets/rockchip/armv8\n"
+                "\tln -sfn ../usr/lib/os-release build_dir/target-aarch64_generic_musl/root-rockchip/etc/os-release\n"
+                '\tcp -a "$(FILES)/." build_dir/target-aarch64_generic_musl/root-rockchip/\n'
+                "\tpython3 -c \"import pathlib,re; p=pathlib.Path('build_dir/target-aarch64_generic_musl/root-rockchip/etc/openwrt_release'); p.write_text(re.sub(r\\\"(DISTRIB_DESCRIPTION='.+)'$$\\\", r\\\"\\\\1 unofficial'\\\", p.read_text(), flags=re.M))\"\n"
+                "\tprintf 'img' > bin/targets/rockchip/armv8/istoreos-rumu3f_fine3399-squashfs-sysupgrade.img.gz\n"
+                "\tprintf 'kernel - 6.12.122-r1\\n' > bin/targets/rockchip/armv8/istoreos.manifest\n",
+                encoding="utf-8",
+            )
+
+            ib_tar = tmp_path / "mock-ib.tar.zst"
+            subprocess.run(["tar", "--zstd", "-cf", str(ib_tar), "-C", str(tmp_path), "ib-src"], check=True)
+
+            work_ib = tmp_path / "work-ib"
+            dist_dir = tmp_path / "dist"
+            subprocess.run(
+                [
+                    str(REPO_ROOT / "scripts/build-imagebuilder.sh"),
+                    "--ib-tar",
+                    str(ib_tar),
+                    "--lock",
+                    str(REPO_ROOT / "upstream.lock.json"),
+                    "--workdir",
+                    str(work_ib),
+                    "--dist",
+                    str(dist_dir),
+                    "--build-date",
+                    new_date,
+                ],
+                check=True,
+            )
+
+            rootfs = work_ib / "build_dir/target-aarch64_generic_musl/root-rockchip"
+            rel_text = (rootfs / "etc/openwrt_release").read_text(encoding="utf-8")
+            os_text = (rootfs / "usr/lib/os-release").read_text(encoding="utf-8")
+            ver_text = (rootfs / "etc/openwrt_version").read_text(encoding="utf-8").strip()
+
+            self.assertIn(f"DISTRIB_REVISION='{new_rev}'", rel_text)
+            self.assertIn(f"DISTRIB_DESCRIPTION='iStoreOS 25.12.7 {new_rev} unofficial'", rel_text)
+            self.assertIn(f'BUILD_ID="{new_rev}"', os_text)
+            self.assertIn(f'OPENWRT_RELEASE="iStoreOS 25.12.7 {new_rev}"', os_text)
+            self.assertEqual(ver_text, new_rev)
+            self.assertTrue((rootfs / "etc/os-release").is_symlink())
+
     def test_mkpatch_formats_unified_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "sample.txt"
