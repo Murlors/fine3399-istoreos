@@ -17,8 +17,8 @@ define Package/fine3399-wifi-nvram
 endef
 
 define Package/fine3399-wifi-nvram/description
-  Installs the Fine3399 BCM43362 SDIO NVRAM file, brcmfmac module option,
-  and early-boot probe script.
+  Installs the Fine3399 BCM43362 SDIO NVRAM file, board firmware symlinks,
+  and brcmfmac module option.
 endef
 
 define Build/Compile
@@ -34,8 +34,6 @@ define Package/fine3399-wifi-nvram/install
 		$(1)/lib/firmware/brcm/brcmfmac43362-sdio.rockchip,fine3399.txt
 	$(INSTALL_DIR) $(1)/etc/modules.d
 	$(INSTALL_DATA) ./files/etc/modules.d/30-brcmfmac $(1)/etc/modules.d/30-brcmfmac
-	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./files/etc/init.d/fine3399-wifi $(1)/etc/init.d/fine3399-wifi
 endef
 
 $(eval $(call BuildPackage,fine3399-wifi-nvram))
