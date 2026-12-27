@@ -41,14 +41,8 @@ def update_index(existing_text: str, version: str, max_entries: int = 10) -> str
 
 KEY_PACKAGES = (
     "kernel",
-    "uhttpd",
-    "dropbear",
-    "kmod-fine3399-st7735s",
     "fine3399-lcd",
     "luci-app-fine3399-lcd",
-    "fine3399-wifi-nvram",
-    "libwebsockets-full",
-    "ttyd",
 )
 
 
@@ -61,25 +55,34 @@ def parse_packages_manifest(path: Path) -> dict[str, str]:
     return pkgs
 
 
+BUILD_MODE_LABELS = {
+    "full": "源码全量编译",
+    "imagebuilder": "ImageBuilder 离线重打包",
+}
+
+
 def render_release_notes(
     meta: dict[str, object],
     filename: str,
     sha256: str,
     md5: str,
     packages: dict[str, str],
+    changelog: str = "",
 ) -> str:
-    mode = meta.get("build_mode", "full")
+    mode_raw = str(meta.get("build_mode", "full"))
+    mode_label = BUILD_MODE_LABELS.get(mode_raw, mode_raw)
     commit = str(meta["istoreos_commit"])[:10]
-    lines = [
-        f"## Fine3399 iStoreOS `{meta['version']}`",
-        "",
+    lines = [f"## Fine3399 iStoreOS `{meta['version']}`", ""]
+    if changelog.strip():
+        lines.extend(["### 更新内容", "", changelog.strip(), "", "### 固件信息", ""])
+    lines.extend([
         f"- **固件文件**：`{filename}`",
         f"- **OpenWrt 基线**：`{meta['openwrt_version']}`",
         f"- **上游质检锚点**：`r4s {meta['anchor_release']}` (`{commit}`)",
-        f"- **构建方式**：`{mode}`",
+        f"- **构建方式**：{mode_label}",
         f"- **SHA256**：`{sha256}`",
         f"- **MD5**：`{md5}`",
-    ]
+    ])
     rows = [(k, packages[k]) for k in KEY_PACKAGES if k in packages]
     if rows:
         lines.extend(["", "### 关键组件版本", "", "| 软件包 | 版本 |", "| --- | --- |"])
@@ -132,7 +135,7 @@ def main() -> int:
         )
         args.release_notes_out.parent.mkdir(parents=True, exist_ok=True)
         args.release_notes_out.write_text(
-            render_release_notes(meta, filename, sha256, md5, pkgs),
+            render_release_notes(meta, filename, sha256, md5, pkgs, changelog=args.notes),
             encoding="utf-8",
         )
     return 0
