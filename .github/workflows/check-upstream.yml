@@ -23,10 +23,13 @@ jobs:
 
       - name: Check KoolCenter r4s anchor for new 25.12 release
         id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 tools/check_upstream.py \
             --lock upstream.lock.json \
             --update \
+            --pr-body-out /tmp/upstream-pr-body.md \
             --github-output "$GITHUB_OUTPUT"
 
       - name: Open or update PR when upstream changed
@@ -35,9 +38,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE: ${{ steps.check.outputs.release }}
           OPENWRT_VERSION: ${{ steps.check.outputs.openwrt_version }}
-          COMMIT: ${{ steps.check.outputs.commit }}
         run: |
-          branch="chore/upstream-${RELEASE}"
+          branch="chore/upstream-bump"
+          pr_title="同步上游 iStoreOS 至 ${RELEASE}（OpenWrt ${OPENWRT_VERSION}）"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin "$branch" 2>/dev/null || true
@@ -53,20 +56,12 @@ jobs:
 
           pr_num=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')
           if [ -n "$pr_num" ] && [ "$pr_num" != "null" ]; then
-            echo "PR #$pr_num already open for $branch"
+            gh pr edit "$pr_num" --title "$pr_title" --body-file /tmp/upstream-pr-body.md
+            echo "Updated open PR #$pr_num for $branch"
           else
             gh pr create \
               --base main \
               --head "$branch" \
-              --title "chore(upstream): bump iStoreOS to ${RELEASE} (OpenWrt ${OPENWRT_VERSION})" \
-              --body "$(cat <<EOF
-          Detected a new official KoolCenter RK3399 (\`r4s\`) release on \`istoreos-25.12\`:
-
-          - **Release**: \`${RELEASE}\`
-          - **OpenWrt base**: \`${OPENWRT_VERSION}\`
-          - **iStoreOS commit**: \`${COMMIT}\`
-
-          Review the upstream changes, merge this PR, then run **Build Fine3399 iStoreOS** with \`publish_release=true\` (or push a \`v*\` tag) to publish the Release and update the OTA channel.
-          EOF
-          )"
+              --title "$pr_title" \
+              --body-file /tmp/upstream-pr-body.md
           fi

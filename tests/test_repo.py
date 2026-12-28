@@ -241,15 +241,54 @@ class RepoContractTests(unittest.TestCase):
         sample_ver = (
             "[istoreos-25.12.7-2026122401-r4s-squashfs.img.gz](istoreos-25.12.7-2026122401-r4s-squashfs.img.gz)\n"
             "SHA256: abc\n"
+            "MD5: def\n\n"
+            "- 修复若干内核问题\n"
         )
         self.assertEqual(
             check_upstream.parse_version_latest(sample_ver),
             ("25.12.7", "25.12.7-2026122401"),
         )
+        self.assertEqual(check_upstream.extract_version_notes(sample_ver), "- 修复若干内核问题")
         sample_feeds = "src-git packages https://github.com/jjm2473/packages.git^" + "a" * 40 + "\n"
         parsed = check_upstream.parse_feeds_buildinfo(sample_feeds)
         self.assertEqual(len(parsed), 1)
         self.assertEqual(parsed[0]["name"], "packages")
+
+        old_lock = {
+            "anchor": {"release": "25.12.7-2026122401", "openwrt_version": "25.12.7"},
+            "istoreos": {"url": "https://github.com/istoreos/istoreos.git", "commit": "1" * 40},
+            "feeds": [
+                {"name": "packages", "url": "https://github.com/jjm2473/packages.git", "commit": "a" * 40},
+                {"name": "oldfeed", "url": "https://github.com/example/old.git", "commit": "c" * 40},
+            ],
+        }
+        new_lock = {
+            "anchor": {"release": "25.12.8-2026123101", "openwrt_version": "25.12.8"},
+            "istoreos": {"url": "https://github.com/istoreos/istoreos.git", "commit": "2" * 40},
+            "feeds": [
+                {"name": "packages", "url": "https://github.com/jjm2473/packages.git", "commit": "b" * 40},
+                {"name": "newfeed", "url": "https://github.com/example/new.git", "commit": "d" * 40},
+            ],
+        }
+        body = check_upstream.render_pr_body(old_lock, new_lock, sample_ver)
+        self.assertIn("https://github.com/istoreos/istoreos/compare/1111111111...2222222222", body)
+        self.assertIn("https://github.com/jjm2473/packages/compare/aaaaaaaaaa...bbbbbbbbbb", body)
+        self.assertIn("新增 `dddddddddd`", body)
+        self.assertIn("移除（原 `cccccccccc`）", body)
+        self.assertIn("- 修复若干内核问题", body)
+
+        orig_fetch = check_upstream.fetch_text
+        seen_calls: list[tuple[str, dict[str, str] | None]] = []
+        try:
+            def fake_fetch(url: str, timeout: int = 30, headers: dict[str, str] | None = None, retries: int = 3) -> str:
+                seen_calls.append((url, headers))
+                return "e" * 40 + "\n"
+            check_upstream.fetch_text = fake_fetch
+            self.assertEqual(check_upstream.resolve_full_commit("db43fe325d"), "e" * 40)
+        finally:
+            check_upstream.fetch_text = orig_fetch
+        self.assertEqual(seen_calls[0][0], "https://api.github.com/repos/istoreos/istoreos/commits/db43fe325d")
+        self.assertEqual(seen_calls[0][1], {"Accept": "application/vnd.github.sha"})
 
     def test_verify_image_and_ota_generation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
