@@ -175,6 +175,26 @@ PY
 echo "==> Repacking Fine3399 image via ImageBuilder"
 echo "PACKAGES: $PACKAGES"
 
+# Configure local standalone packages/ first, followed by CERNET user-space
+# feeds (base/packages/luci/routing, omitting dead upstream kmods), so 2-min
+# ImageBuilder repacks can add new user-space packages without a full build
+# while preferring local self-built/patched packages on equal versions.
+if [ -x "$APK_BIN" ]; then
+	ARCH_PACKAGES=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\([^"]*\)"$/\1/p' "$WORK_IB/.config" 2>/dev/null | head -n 1 || true)
+	ARCH_PACKAGES="${ARCH_PACKAGES:-aarch64_generic}"
+	REPO_TMPL=$(sed -n 's/^CONFIG_VERSION_REPO="\([^"]*\)"$/\1/p' "$DIFFCONFIG" 2>/dev/null | head -n 1 || true)
+	REPO_BASE="${REPO_TMPL:-https://mirrors.cernet.edu.cn/openwrt/releases/%V}"
+	REPO_BASE="${REPO_BASE//%V/$OPENWRT_VERSION}"
+	REPO_BASE="${REPO_BASE%/}"
+	cat > "$WORK_IB/repositories" <<EOF
+$WORK_IB/packages/packages.adb
+${REPO_BASE}/packages/${ARCH_PACKAGES}/base/packages.adb
+${REPO_BASE}/packages/${ARCH_PACKAGES}/packages/packages.adb
+${REPO_BASE}/packages/${ARCH_PACKAGES}/luci/packages.adb
+${REPO_BASE}/packages/${ARCH_PACKAGES}/routing/packages.adb
+EOF
+fi
+
 cd "$WORK_IB"
 make image \
 	PROFILE="rumu3f_fine3399" \

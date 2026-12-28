@@ -108,7 +108,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd device-tree-compiler jq file rsync unzip
+          sudo apt-get install -y --no-install-recommends zstd device-tree-compiler jq file rsync unzip wget ca-certificates
 
       - name: Repack firmware using cached standalone ImageBuilder
         if: inputs.build_scope == 'imagebuilder'
