@@ -106,6 +106,7 @@ class RepoContractTests(unittest.TestCase):
             subprocess.run(cmd, check=True)
 
             self.assertFalse((workdir / "tmp/info/.packageinfo-kernel_linux").exists())
+            self.assertNotIn("kmods/$(LINUX_VERSION)", (workdir / "include/feeds.mk").read_text(encoding="utf-8"))
             self.assertIn("CONFIG_ROCKCHIP_VOP=y", (workdir / "target/linux/rockchip/modules.mk").read_text(encoding="utf-8"))
             self.assertEqual(
                 (workdir / "target/linux/rockchip/image/armv8.mk").read_text(encoding="utf-8").count("define Device/rumu3f_fine3399"),

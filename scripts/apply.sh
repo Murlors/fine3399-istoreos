@@ -22,6 +22,7 @@ if [ "$DISABLE_OTA" -eq 0 ] && [ -z "$OTA_URL_BASE" ] && [ -f "$LOCK_FILE" ]; th
 fi
 
 for required in \
+	"$WORKDIR/include/feeds.mk" \
 	"$WORKDIR/target/linux/rockchip/image/armv8.mk" \
 	"$WORKDIR/target/linux/rockchip/modules.mk" \
 	"$WORKDIR/target/linux/rockchip/armv8/config-6.12" \
@@ -443,6 +444,36 @@ if sentinel not in text:
     path.write_text(updated, encoding="utf-8")
 PY
 fi
+
+# Custom kernel options (iStoreOS + Docker + Fine3399) produce a unique kernel
+# vermagic that never exists on upstream OpenWrt/CERNET kmods mirrors, causing
+# `apk update` to hit a guaranteed 404. Needed kmods are built into the image;
+# drop the dead kmods URL while keeping core/base/luci/packages/routing feeds.
+echo "==> Removing guaranteed-404 upstream kmods feed from include/feeds.mk"
+python3 - "$WORKDIR/include/feeds.mk" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+if "kmods/$(LINUX_VERSION)" in text:
+    updated = re.sub(
+        r"^[ \t]*\$\(if [^,\n]+,[ \t]*(?:\\\n[ \t]*)?echo '[^']*kmods/\$\(LINUX_VERSION\)[^']*';\)[ \t]*\\\n",
+        "",
+        text,
+        flags=re.MULTILINE,
+    )
+    updated = re.sub(
+        r"^[ \t]*echo '[^']*kmods/\$\(LINUX_VERSION\)[^']*';[ \t]*\\\n",
+        "",
+        updated,
+        flags=re.MULTILINE,
+    )
+    if "kmods/$(LINUX_VERSION)" in updated:
+        raise SystemExit("Failed to remove kmods feed entry from include/feeds.mk")
+    path.write_text(updated, encoding="utf-8")
+PY
 
 echo "==> Syncing runtime overlay files into $WORKDIR/files"
 mkdir -p "$WORKDIR/files"
