@@ -292,6 +292,158 @@ if updated != text:
 PY
 fi
 
+# Default Docker engine data-root to /overlay/docker/engine (direct ext4 on p3,
+# outside OverlayFS upperdir), guard against overwriting user-customized paths
+# on backup restore, align mount.lua, and make isos_stop unmount safely/boundedly.
+ISTOREOS_UCI="$WORKDIR/package/istoreos-files/files/etc/uci-defaults/09_istoreos"
+if [ -f "$ISTOREOS_UCI" ]; then
+	echo "==> Guarding Docker default data-root (/overlay/docker/engine) in 09_istoreos"
+	python3 - "$ISTOREOS_UCI" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+sentinel = "# fine3399: preserve custom docker data_root"
+if sentinel not in text:
+    replacement = (
+        f"{sentinel}\n"
+        "cur_docker_root=$(uci -q get dockerd.globals.data_root || true)\n"
+        "case \"$cur_docker_root\" in\n"
+        "    ''|/opt/docker|/opt/docker/)\n"
+        "        uci set dockerd.globals.data_root=/overlay/docker/engine\n"
+        "        ;;\n"
+        "esac"
+    )
+    pattern = re.compile(r"^[ \t]*uci set dockerd\.globals\.data_root=\S+[ \t]*$", re.MULTILINE)
+    updated, count = pattern.subn(lambda _: replacement, text, count=1)
+    if count == 0:
+        raise SystemExit("dockerd.globals.data_root assignment not found in 09_istoreos")
+    path.write_text(updated, encoding="utf-8")
+PY
+fi
+
+ISTOREOS_MK="$WORKDIR/package/istoreos-files/Makefile"
+if [ -f "$ISTOREOS_MK" ]; then
+	echo "==> Aligning mount.lua Docker target (/overlay/docker/engine) in istoreos-files/Makefile"
+	python3 - "$ISTOREOS_MK" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+updated = text.replace('"/overlay/upper/opt/docker"', '"/overlay/docker/engine"')
+if updated != text:
+    path.write_text(updated, encoding="utf-8")
+PY
+fi
+
+ISOS_STOP="$WORKDIR/package/istoreos-files/files/etc/init.d/isos_stop"
+if [ -f "$ISOS_STOP" ]; then
+	echo "==> Updating isos_stop to unmount active Docker data_root safely with retry cap"
+	python3 - "$ISOS_STOP" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+sentinel = "# fine3399: safe bounded data_root unmount"
+if sentinel not in text:
+    replacement = (
+        f"\t{sentinel}\n"
+        "\tlocal data_root submounts mp tries=0\n"
+        "\tdata_root=$(uci -q get dockerd.globals.data_root 2>/dev/null || true)\n"
+        "\tdata_root=${data_root%/}\n"
+        "\tcase \"$data_root\" in\n"
+        "\t\t/*) ;;\n"
+        "\t\t*) data_root=\"\" ;;\n"
+        "\tesac\n"
+        "\tcase \"$data_root\" in\n"
+        "\t\t''|/|/boot|/dev|/etc|/lib|/mnt|/overlay|/overlay/upper|/proc|/rom|/root|/run|/sys|/tmp|/usr|/var)\n"
+        "\t\t\tdata_root=\"\"\n"
+        "\t\t\t;;\n"
+        "\tesac\n"
+        "\tif [ -n \"$data_root\" ] && [ -d \"$data_root\" ]; then\n"
+        "\t\twhile [ \"$tries\" -lt 5 ]; do\n"
+        "\t\t\tsubmounts=$(awk -v p=\"$data_root\" '$2 == p || index($2, p \"/\") == 1 {print $2}' /proc/mounts | sort -r)\n"
+        "\t\t\t[ -n \"$submounts\" ] || break\n"
+        "\t\t\tprintf '%s\\n' \"$submounts\" | while IFS= read -r mp; do\n"
+        "\t\t\t\t[ -n \"$mp\" ] || continue\n"
+        "\t\t\t\t/usr/bin/umount -d \"$mp\" 2>/dev/null || umount \"$mp\" 2>/dev/null || true\n"
+        "\t\t\tdone\n"
+        "\t\t\ttries=$((tries + 1))\n"
+        "\t\tdone\n"
+        "\tfi"
+    )
+    pattern = re.compile(r"^[ \t]*while\s+/usr/bin/umount\b[^\n]*$", re.MULTILINE)
+    updated, count = pattern.subn(lambda _: replacement, text, count=1)
+    if count == 0:
+        raise SystemExit("umount loop anchor not found in isos_stop")
+    path.write_text(updated, encoding="utf-8")
+PY
+fi
+
+# Allow dockerd 75s for graceful container shutdown (procd term_timeout and
+# scoped SERVICE_STOP_TIME in stop_service, leaving global SERVICE_STOP_TIME untouched).
+DOCKERD_INIT="$WORKDIR/feeds/packages/utils/dockerd/files/dockerd.init"
+if [ -f "$DOCKERD_INIT" ]; then
+	echo "==> Setting 75s graceful stop timeout in feeds/packages/utils/dockerd/files/dockerd.init"
+	python3 - "$DOCKERD_INIT" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+orig = text
+
+if "procd_set_param term_timeout" not in text:
+    start_re = re.compile(r"(start_service\(\)\s*\{.*?)(^[ \t]*procd_close_instance\b)", re.MULTILINE | re.DOTALL)
+    text, n = start_re.subn(r"\1\tprocd_set_param term_timeout 75\n\2", text, count=1)
+    if n == 0:
+        raise SystemExit("start_service()/procd_close_instance anchor not found in dockerd.init")
+
+if "SERVICE_STOP_TIME=75 service_stop" not in text:
+    stop_re = re.compile(r"(^[ \t]*)(service_stop\s+\"/usr/bin/dockerd\")", re.MULTILINE)
+    text, n = stop_re.subn(r"\1SERVICE_STOP_TIME=75 \2", text, count=1)
+    if n == 0:
+        raise SystemExit('service_stop "/usr/bin/dockerd" anchor not found in dockerd.init')
+
+if text != orig:
+    path.write_text(text, encoding="utf-8")
+PY
+fi
+
+# Stop dockerd gracefully before stage2 kills remaining processes after 4s during sysupgrade/OTA.
+UPGRADE_STAGE2="$WORKDIR/package/base-files/files/lib/upgrade/stage2"
+if [ -f "$UPGRADE_STAGE2" ]; then
+	echo "==> Adding graceful dockerd shutdown before stage2 kill_remaining"
+	python3 - "$UPGRADE_STAGE2" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+sentinel = "# fine3399: stop dockerd gracefully before stage2 kills remaining processes"
+if sentinel not in text:
+    block = (
+        f"{sentinel}\n"
+        "if [ -x /etc/init.d/dockerd ] && pidof dockerd >/dev/null 2>&1; then\n"
+        "\tv \"Stopping dockerd gracefully before upgrade...\"\n"
+        "\t/etc/init.d/dockerd stop 2>/dev/null || true\n"
+        "fi\n\n"
+    )
+    anchor_re = re.compile(r"^for service in /etc/init\.d/\*;", re.MULTILINE)
+    updated, count = anchor_re.subn(lambda m: block + m.group(0), text, count=1)
+    if count == 0:
+        raise SystemExit("service teardown loop anchor not found in lib/upgrade/stage2")
+    path.write_text(updated, encoding="utf-8")
+PY
+fi
+
 echo "==> Syncing runtime overlay files into $WORKDIR/files"
 mkdir -p "$WORKDIR/files"
 cp -a "$REPO_DIR/files/." "$WORKDIR/files/"
