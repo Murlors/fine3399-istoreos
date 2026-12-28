@@ -178,7 +178,7 @@ def render_pr_body(
         "",
         "### 合并后操作",
         "",
-        "确认变更无异常并合并本 PR 后，前往 Actions 手动触发 **Build Fine3399 iStoreOS**（选择 `build_scope=full`，确认发版则勾选 `publish_release=true`）。",
+        "确认变更无异常并合并本 PR 后，前往 Actions 手动触发 **Build Fine3399 iStoreOS**（选择 `build_scope=full`，默认 `publish_release=true` 校验通过后自动发版并更新 OTA）。",
     ])
     return "\n".join(lines) + "\n"
 

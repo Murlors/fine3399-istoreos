@@ -34,7 +34,7 @@ on:
       publish_release:
         description: "After build & verify pass, publish Release (v<ver>-<YYYYMMDDHH>) and update OTA channel (works with full and imagebuilder)"
         required: false
-        default: false
+        default: true
         type: boolean
   push:
     tags:

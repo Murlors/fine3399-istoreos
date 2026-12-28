@@ -100,7 +100,7 @@ Fork 仓库并在 **Settings → Actions → General** 开启读写及 PR 权限
 
 - **`CI Test`**：推送 / PR 时自动运行语法检查与单元测试（`make test`）；
 - **`Check Upstream iStoreOS Release`**：每周自动检测 KoolCenter 官方 `r4s` 新版本，有更新时自动创建或刷新同步 PR；
-- **`Build Fine3399 iStoreOS`**：手动触发构建，支持 `full`（源码全量编译）与 `imagebuilder`（复用缓存 ~2 分钟快速重打包）；勾选 `publish_release=true` 后在校验通过时自动发正式 Release 并更新 OTA 通道。
+- **`Build Fine3399 iStoreOS`**：手动触发构建，支持 `full`（源码全量编译）与 `imagebuilder`（复用缓存 ~2 分钟快速重打包）；默认 `publish_release=true`，校验通过后自动发正式 Release 并更新 OTA 通道（仅验证编译可取消勾选）。
 
 ### 本地 Linux 构建
 
