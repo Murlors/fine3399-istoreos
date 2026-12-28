@@ -2,8 +2,8 @@ name: Check Upstream iStoreOS Release
 
 on:
   schedule:
-    # Every Monday at 02:00 UTC (10:00 CST)
-    - cron: "0 2 * * 1"
+    # Every Monday at 04:37 CST (Sunday 20:37 UTC); off-hour minute avoids :00 queue drops
+    - cron: "37 20 * * 0"
   workflow_dispatch:
 
 permissions:
