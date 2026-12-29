@@ -19,6 +19,7 @@ DEFCONFIG_ONLY=0
 SKIP_FAST_FAIL=0
 WITH_IMAGEBUILDER=0
 DDR_DIAG=0
+DDR_DIAG_PMIC=0
 IB_OUT=""
 BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d%H)
 
@@ -36,6 +37,7 @@ while [ "$#" -gt 0 ]; do
 		--skip-fast-fail) SKIP_FAST_FAIL=1; shift ;;
 		--with-imagebuilder) WITH_IMAGEBUILDER=1; shift ;;
 		--ddr-diag) DDR_DIAG=1; shift ;;
+		--ddr-diag-pmic) DDR_DIAG=1; DDR_DIAG_PMIC=1; shift ;;
 		--imagebuilder-out) IB_OUT="$2"; shift 2 ;;
 		--build-date) BUILD_DATE="$2"; shift 2 ;;
 		*) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -322,20 +324,20 @@ if [ "$BOARD_ONLY" -eq 1 ] || [ "$SKIP_FAST_FAIL" -eq 0 ]; then
 	done
 
 	if [ "$BOARD_ONLY" -eq 1 ]; then
-		# Isolate default (0) vs diag (1) U-Boot builds from stale stamps & ccache.
+		# Isolate diag0-pmic0, diag1-pmic0, diag1-pmic1 U-Boot builds from stale stamps & ccache.
 		make package/boot/uboot-rockchip/clean -j"$JOBS"
 		(
 			export CCACHE_DISABLE=1
-			run_make "Board stage 2/3: RK3399 TF-A and U-Boot 2025.10 (FINE3399_DDR_DIAG=0)" \
+			run_make "Board stage 2a: RK3399 TF-A and U-Boot 2025.10 (diag0-pmic0)" \
 				package/boot/arm-trusted-firmware-rockchip/compile \
 				package/boot/uboot-rockchip/compile \
-				FINE3399_DDR_DIAG=0 FINE3399_REPO_REV="$FINE3399_REPO_REV"
+				FINE3399_DDR_DIAG=0 FINE3399_DDR_DIAG_PMIC=0 FINE3399_REPO_REV="$FINE3399_REPO_REV"
 		)
 	else
-		run_make "Board stage 2/3: RK3399 TF-A and U-Boot 2025.10 (FINE3399_DDR_DIAG=$DDR_DIAG)" \
+		run_make "Board stage 2/3: RK3399 TF-A and U-Boot 2025.10 (diag=$DDR_DIAG pmic=$DDR_DIAG_PMIC)" \
 			package/boot/arm-trusted-firmware-rockchip/compile \
 			package/boot/uboot-rockchip/compile \
-			FINE3399_DDR_DIAG="$DDR_DIAG" FINE3399_REPO_REV="$FINE3399_REPO_REV"
+			FINE3399_DDR_DIAG="$DDR_DIAG" FINE3399_DDR_DIAG_PMIC="$DDR_DIAG_PMIC" FINE3399_REPO_REV="$FINE3399_REPO_REV"
 	fi
 	run_make "Board stage 3/3: Fine3399 LCD driver, daemon, and Wi-Fi NVRAM" \
 		package/feeds/fine3399/fine3399-st7735s/compile \
@@ -348,7 +350,7 @@ if [ "$BOARD_ONLY" -eq 1 ]; then
 	rm -rf "$BOARD_OUT"
 	mkdir -p "$BOARD_OUT"
 
-	DTB=$(find "$WORKDIR/build_dir" -maxdepth 4 -name 'rk3399-fine3399.dtb' -o -name 'image-rk3399-fine3399.dtb' | head -n 1 || true)
+	DTB=$(find "$WORKDIR/build_dir" -maxdepth 9 \( -path '*/arch/arm64/boot/dts/rockchip/rk3399-fine3399.dtb' -o -name 'image-rk3399-fine3399.dtb' \) | head -n 1 || true)
 	UBOOT_BIN=$(find "$WORKDIR/staging_dir" -maxdepth 4 -name 'fine3399-rk3399-u-boot-rockchip.bin' | head -n 1 || true)
 	UBOOT_BUILD_DIR=$(find "$WORKDIR/build_dir" -maxdepth 4 -type d -path '*/u-boot-fine3399-rk3399/u-boot-*' | head -n 1 || true)
 	LINUX_BUILD_DIR=$(dirname "$LINUX_CFG")
@@ -370,45 +372,74 @@ if [ "$BOARD_ONLY" -eq 1 ]; then
 	if [ -f "$WORKDIR/package/boot/uboot-rockchip/patches/997-rk3399-fix-pctl-start-grf-writes.patch" ]; then
 		PCTL_FIX=1
 	fi
-	DEFAULT_BUILD_ID="f3399-${FINE3399_REPO_REV}-diag0-pctl${PCTL_FIX}"
-	DIAG_BUILD_ID="f3399-${FINE3399_REPO_REV}-diag1-pctl${PCTL_FIX}"
+	ID_D0P0="f3399-${FINE3399_REPO_REV}-diag0-pmic0-pctl${PCTL_FIX}"
+	ID_D1P0="f3399-${FINE3399_REPO_REV}-diag1-pmic0-pctl${PCTL_FIX}"
+	ID_D1P1="f3399-${FINE3399_REPO_REV}-diag1-pmic1-pctl${PCTL_FIX}"
 
-	echo "==> Snapshotting default U-Boot (FINE3399_DDR_DIAG=0, $DEFAULT_BUILD_ID) artifacts"
+	echo "==> Snapshotting U-Boot ($ID_D0P0)"
+	cp "$UBOOT_BIN" "$BOARD_OUT/fine3399-rk3399-u-boot-rockchip-${ID_D0P0}.bin"
 	python3 "$REPO_DIR/tools/inspect_board_artifacts.py" snapshot-uboot \
 		--uboot-build-dir "$UBOOT_BUILD_DIR" \
-		--out-dir "$BOARD_OUT/uboot-default" \
+		--out-dir "$BOARD_OUT/uboot-diag0-pmic0" \
 		${TOOLCHAIN_BIN:+--toolchain-bin "$TOOLCHAIN_BIN"} \
-		--expected-build-id "$DEFAULT_BUILD_ID" \
-		--label default
+		--expected-build-id "$ID_D0P0" \
+		--label diag0-pmic0
 
-	echo "==> Building isolated comparison U-Boot (FINE3399_DDR_DIAG=1, $DIAG_BUILD_ID, CCACHE_DISABLE=1)"
+	echo "==> Building isolated U-Boot ($ID_D1P0, CCACHE_DISABLE=1)"
 	make package/boot/uboot-rockchip/clean -j"$JOBS"
 	(
 		export CCACHE_DISABLE=1
-		run_make "Board stage 2b: U-Boot 2025.10 (FINE3399_DDR_DIAG=1)" \
+		run_make "Board stage 2b: U-Boot 2025.10 (diag1-pmic0)" \
 			package/boot/uboot-rockchip/compile \
-			FINE3399_DDR_DIAG=1 FINE3399_REPO_REV="$FINE3399_REPO_REV"
+			FINE3399_DDR_DIAG=1 FINE3399_DDR_DIAG_PMIC=0 FINE3399_REPO_REV="$FINE3399_REPO_REV"
 	)
-
 	UBOOT_BUILD_DIR=$(find "$WORKDIR/build_dir" -maxdepth 4 -type d -path '*/u-boot-fine3399-rk3399/u-boot-*' | head -n 1 || true)
-	[ -d "$UBOOT_BUILD_DIR" ] || { echo "Diag comparison build missing U-Boot build dir" >&2; exit 1; }
+	[ -d "$UBOOT_BUILD_DIR" ] || { echo "diag1-pmic0 build missing U-Boot build dir" >&2; exit 1; }
+	cp "$UBOOT_BIN" "$BOARD_OUT/fine3399-rk3399-u-boot-rockchip-${ID_D1P0}.bin"
 	python3 "$REPO_DIR/tools/inspect_board_artifacts.py" snapshot-uboot \
 		--uboot-build-dir "$UBOOT_BUILD_DIR" \
-		--out-dir "$BOARD_OUT/uboot-diag" \
+		--out-dir "$BOARD_OUT/uboot-diag1-pmic0" \
 		${TOOLCHAIN_BIN:+--toolchain-bin "$TOOLCHAIN_BIN"} \
-		--expected-build-id "$DIAG_BUILD_ID" \
-		--label diag
+		--expected-build-id "$ID_D1P0" \
+		--label diag1-pmic0
 
-	# Restore default U-Boot binary in staging_dir and clear diag build dir so a
-	# reused local workdir never ships FINE3399_DDR_DIAG=1 by accident.
+	echo "==> Building isolated U-Boot ($ID_D1P1, CCACHE_DISABLE=1)"
+	make package/boot/uboot-rockchip/clean -j"$JOBS"
+	(
+		export CCACHE_DISABLE=1
+		run_make "Board stage 2c: U-Boot 2025.10 (diag1-pmic1)" \
+			package/boot/uboot-rockchip/compile \
+			FINE3399_DDR_DIAG=1 FINE3399_DDR_DIAG_PMIC=1 FINE3399_REPO_REV="$FINE3399_REPO_REV"
+	)
+	UBOOT_BUILD_DIR=$(find "$WORKDIR/build_dir" -maxdepth 4 -type d -path '*/u-boot-fine3399-rk3399/u-boot-*' | head -n 1 || true)
+	[ -d "$UBOOT_BUILD_DIR" ] || { echo "diag1-pmic1 build missing U-Boot build dir" >&2; exit 1; }
+	cp "$UBOOT_BIN" "$BOARD_OUT/fine3399-rk3399-u-boot-rockchip-${ID_D1P1}.bin"
+	python3 "$REPO_DIR/tools/inspect_board_artifacts.py" snapshot-uboot \
+		--uboot-build-dir "$UBOOT_BUILD_DIR" \
+		--out-dir "$BOARD_OUT/uboot-diag1-pmic1" \
+		${TOOLCHAIN_BIN:+--toolchain-bin "$TOOLCHAIN_BIN"} \
+		--expected-build-id "$ID_D1P1" \
+		--label diag1-pmic1
+
+	# Restore default (diag0-pmic0) U-Boot binary in staging_dir and clear build dir so a
+	# reused local workdir never ships diagnostic U-Boot by accident.
 	make package/boot/uboot-rockchip/clean -j"$JOBS"
 	mkdir -p "$(dirname "$UBOOT_BIN")"
 	cp "$BOARD_OUT/fine3399-rk3399-u-boot-rockchip.bin" "$UBOOT_BIN"
 
-	echo "==> Generating Stage-1 board audit & OFF/ON comparison report"
+	(
+		cd "$BOARD_OUT"
+		sha256sum \
+			"fine3399-rk3399-u-boot-rockchip-${ID_D0P0}.bin" \
+			"fine3399-rk3399-u-boot-rockchip-${ID_D1P0}.bin" \
+			"fine3399-rk3399-u-boot-rockchip-${ID_D1P1}.bin" > MANIFEST.sha256
+	)
+
+	echo "==> Generating 3-variant board audit & comparison report"
 	python3 "$REPO_DIR/tools/inspect_board_artifacts.py" report \
-		--default-dir "$BOARD_OUT/uboot-default" \
-		--diag-dir "$BOARD_OUT/uboot-diag" \
+		--diag0-dir "$BOARD_OUT/uboot-diag0-pmic0" \
+		--diag1-pmic0-dir "$BOARD_OUT/uboot-diag1-pmic0" \
+		--diag1-pmic1-dir "$BOARD_OUT/uboot-diag1-pmic1" \
 		--kernel-out "$BOARD_OUT/kernel" \
 		--linux-build-dir "$LINUX_BUILD_DIR" \
 		${DTB:+--linux-dtb "$DTB"} \
@@ -419,8 +450,8 @@ if [ "$BOARD_ONLY" -eq 1 ]; then
 	exit 0
 fi
 
-run_make "Full firmware build (FINE3399_DDR_DIAG=$DDR_DIAG)" world \
-	FINE3399_DDR_DIAG="$DDR_DIAG" FINE3399_REPO_REV="$FINE3399_REPO_REV"
+run_make "Full firmware build (diag=$DDR_DIAG pmic=$DDR_DIAG_PMIC)" world \
+	FINE3399_DDR_DIAG="$DDR_DIAG" FINE3399_DDR_DIAG_PMIC="$DDR_DIAG_PMIC" FINE3399_REPO_REV="$FINE3399_REPO_REV"
 
 # Record hostpkg stamp paths inside staging_dir/hostpkg so CI can cache
 # staging_dir/hostpkg cleanly without archiving GBs of build_dir/hostpkg sources.

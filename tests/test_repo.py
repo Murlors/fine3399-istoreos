@@ -164,25 +164,31 @@ class RepoContractTests(unittest.TestCase):
             subprocess.run([node, "--check", str(luci_dir / "files/www/luci-static/resources/view/fine3399-lcd/config.js")], check=True)
 
     def test_board_artifact_inspector_logic(self) -> None:
-        """Verify AArch64 pctl_start decoder (real eMMC opcodes), subblob parity, and DTS audit."""
+        """Verify AArch64 pctl_start 4-write decoder, TPL .bss/DTB overlap gate, SPL isolation, and DTS audit."""
         sys.path.insert(0, str(REPO_ROOT / "tools"))
         import inspect_board_artifacts as iba  # type: ignore[import-not-found]
 
+        # Real CI Run 52465887171 opcodes (including 3-insn gap on Ch1 restore + noise dmb/str)
         sample_disasm = [
-            "    8b78:\t52a02000 \tmov\tw0, #0x1000000",
-            "    8b7c:\td5033fbf \tdmb\tsy",
-            "    8b80:\tb900a3e0 \tstr\tw0, [sp, #160]",
-            "    8b84:\tb94ef661 \tldr\tw1, [x19, #3828]",
-            "    8ba4:\tb9432ea2 \tldr\tw2, [x21, #812]",
-            "    8ba8:\t320883e0 \tmov\tw0, #0x1000100",
-            "    8bac:\td5033fbf \tdmb\tsy",
-            "    8bb0:\tb900a3e0 \tstr\tw0, [sp, #160]",
-            "    8c1c:\t52a02000 \tmov\tw0, #0x1000000",
-            "    8c20:\td5033fbf \tdmb\tsy",
-            "    8c24:\tb900abe0 \tstr\tw0, [sp, #168]",
-            "    8c50:\t320883e0 \tmov\tw0, #0x1000100",
-            "    8c54:\td5033fbf \tdmb\tsy",
-            "    8c58:\tb900abe0 \tstr\tw0, [sp, #168]",
+            "    ff8ca378:\td5033fbf \tdmb\tsy",
+            "    ff8ca37c:\t52a02000 \tmov\tw0, #0x1000000",
+            "    ff8ca380:\tb900a3e0 \tstr\tw0, [sp, #160]",
+            "    ff8ca388:\tb94ef700 \tldr\tw0, [x24, #3828]",
+            "    ff8ca39c:\tb9432f80 \tldr\tw0, [x28, #812]",
+            "    ff8ca3a4:\td5033fbf \tdmb\tsy",
+            "    ff8ca3a8:\t320883e0 \tmov\tw0, #0x1000100",
+            "    ff8ca3ac:\t52810402 \tmov\tw2, #0x820",
+            "    ff8ca3b0:\tb900a3e0 \tstr\tw0, [sp, #160]",
+            "    ff8ca41c:\td5033fbf \tdmb\tsy",
+            "    ff8ca420:\t52a02000 \tmov\tw0, #0x1000000",
+            "    ff8ca424:\tb900abe0 \tstr\tw0, [sp, #168]",
+            "    ff8ca448:\td5033fbf \tdmb\tsy",
+            "    ff8ca44c:\t320883e0 \tmov\tw0, #0x1000100",
+            "    ff8ca450:\t52810402 \tmov\tw2, #0x820",
+            "    ff8ca454:\t912352e3 \tadd\tx3, x23, #0x8d4",
+            "    ff8ca458:\tb900abe0 \tstr\tw0, [sp, #168]",
+            "    ff8ca468:\td5033fbf \tdmb\tsy",
+            "    ff8ca46c:\tb90013e2 \tstr\tw2, [sp, #16]",
         ]
         decoded = iba.decode_aarch64_pctl_lines(sample_disasm)
         self.assertEqual(decoded["pctl_context_sp_store_hits"], 4)
@@ -192,16 +198,31 @@ class RepoContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dtb = root / "u-boot-tpl.dtb"
-            img = root / "u-boot-rockchip.bin"
-            dtb.write_bytes(b"\xd0\x0d\xfe\xedDTB")
-            img.write_bytes(b"HDR" + dtb.read_bytes() + b"TAIL")
-            self.assertEqual(iba.check_subblob(img, dtb)["status"], "MATCH")
-            img.write_bytes(b"CORRUPTED")
-            self.assertEqual(iba.check_subblob(img, dtb)["status"], "MISMATCH")
+            tpl_bin = root / "u-boot-tpl.bin"
+            dtb.write_bytes(b"\xd0\x0d\xfe\xedDTBPAYLOAD")
+            # Overlapping layout (SEPARATE_BSS bug: no padding between nodtb and dtb)
+            tpl_bin.write_bytes(b"N" * 32 + dtb.read_bytes())
+            syms = {"_image_binary_end": 0xFF8C2020, "__bss_start": 0xFF8C2020, "__bss_end": 0xFF8C2038, "__bss_size": 0x18}
+            bad = iba.check_tpl_bss_dtb_layout(0xFF8C2000, 32, len(dtb.read_bytes()), tpl_bin, dtb, syms)
+            self.assertTrue(bad["overlap"])
+            # Properly padded layout (__bss_size zeros before dtb)
+            tpl_bin.write_bytes(b"N" * 32 + b"\x00" * 0x18 + dtb.read_bytes())
+            good = iba.check_tpl_bss_dtb_layout(0xFF8C2000, 32, len(dtb.read_bytes()), tpl_bin, dtb, syms)
+            self.assertFalse(good["overlap"])
+            self.assertEqual(good["dtb_vaddr"], 0xFF8C2038)
 
+            # SPL isolation check (identical except build-ID banner)
+            s0, s1 = root / "spl0.bin", root / "spl1.bin"
+            s0.write_bytes(b"CODE" + b"f3399-abc1234-diag0-pmic0-pctl0" + b"DATA")
+            s1.write_bytes(b"CODE" + b"f3399-abc1234-diag1-pmic0-pctl0" + b"DATA")
+            self.assertTrue(iba.check_spl_identical_except_build_id(s0, "f3399-abc1234-diag0-pmic0-pctl0", s1, "f3399-abc1234-diag1-pmic0-pctl0")["ok"])
+            s1.write_bytes(b"CODE" + b"f3399-abc1234-diag1-pmic0-pctl0" + b"DATX")
+            self.assertFalse(iba.check_spl_identical_except_build_id(s0, "f3399-abc1234-diag0-pmic0-pctl0", s1, "f3399-abc1234-diag1-pmic0-pctl0")["ok"])
+
+            # Real TPL memory-controller node name
             dts = root / "sample.dts"
             dts.write_text(
-                "/ {\n\tdmc {\n\t\tcompatible = \"rockchip,rk3399-dmc\";\n\t\tclocks = <0x02 0xa8>;\n\t};\n"
+                "/ {\n\tmemory-controller {\n\t\tcompatible = \"rockchip,rk3399-dmc\";\n\t\tclocks = <0x8 0xa8>;\n\t};\n"
                 "\ti2c@ff3c0000 {\n\t\tpmic@1b {\n\t\t\tDCDC_REG1 {\n"
                 "\t\t\t\tregulator-name = \"vdd_center\";\n"
                 "\t\t\t\tregulator-min-microvolt = <0xe7ef0>;\n"
@@ -211,7 +232,7 @@ class RepoContractTests(unittest.TestCase):
             )
             audit = iba.audit_dts_text(dts)
             self.assertTrue(audit["has_i2c0"] and audit["has_rk808"] and audit["has_vdd_center"] and audit["has_dmc"])
-            self.assertEqual(audit["dmc_clocks"], "0x02 0xa8")
+            self.assertEqual(audit["dmc_clocks"], "0x8 0xa8")
             self.assertIn("regulator-min-microvolt=0xe7ef0(950000uV)", audit["vdd_center_uv"])
 
 

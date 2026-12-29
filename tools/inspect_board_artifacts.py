@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Snapshot and audit Fine3399 U-Boot (default vs DDR diag) and Linux board artifacts."""
+"""Snapshot and audit Fine3399 U-Boot (3-variant diag0/diag1/pmic1) and Linux board artifacts."""
 
 from __future__ import annotations
 
@@ -9,10 +9,14 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+HANDOFF_START = 0x001F0000
+HANDOFF_END = 0x001F1000
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -59,7 +63,7 @@ def decompile_dtb(dtb: Path, dts: Path, dtc: str | None) -> bool:
 
 
 def inspect_elf(elf: Path, readelf: str | None) -> dict[str, Any]:
-    out: dict[str, Any] = {"sections": {}, "bss_span": None}
+    out: dict[str, Any] = {"sections": {}, "symbols": {}}
     if not elf.is_file() or not readelf:
         return out
     res = subprocess.run([readelf, "-SW", str(elf)], capture_output=True, text=True)
@@ -67,52 +71,178 @@ def inspect_elf(elf: Path, readelf: str | None) -> dict[str, Any]:
         m = re.match(r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\b", line)
         if m and m.group(1) in (".text", ".rodata", ".data", "__u_boot_list", ".bss"):
             out["sections"][m.group(1)] = int(m.group(2), 16)
-    syms: dict[str, int] = {}
     sres = subprocess.run([readelf, "-sW", str(elf)], capture_output=True, text=True)
+    want = ("_image_binary_end", "__bss_start", "__bss_end", "__bss_size")
     for line in sres.stdout.splitlines() if sres.returncode == 0 else ():
         parts = line.split()
-        if len(parts) >= 8 and parts[-1] in ("__bss_start", "__bss_end"):
+        if len(parts) >= 8 and parts[-1] in want:
             try:
-                syms[parts[-1]] = int(parts[1], 16)
+                out["symbols"][parts[-1]] = int(parts[1], 16)
             except ValueError:
                 pass
-    if "__bss_start" in syms and "__bss_end" in syms:
-        out["bss_span"] = syms["__bss_end"] - syms["__bss_start"]
+    return out
+
+
+def parse_map_symbols(map_path: Path) -> dict[str, int]:
+    syms: dict[str, int] = {}
+    if not map_path.is_file():
+        return syms
+    sym_re = re.compile(r"^\s+0x([0-9a-fA-F]+)\s+(_image_binary_end|__bss_start|__bss_end|__bss_size)\s*=")
+    for line in map_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if m := sym_re.match(line):
+            syms[m.group(2)] = int(m.group(1), 16)
+    return syms
+
+
+def check_tpl_bss_dtb_layout(
+    tpl_text_base: int,
+    nodtb_size: int,
+    dtb_size: int,
+    tpl_bin_path: Path,
+    tpl_dtb_path: Path,
+    syms: dict[str, int],
+) -> dict[str, Any]:
+    """Verify TPL .bss [__bss_start, __bss_end) never overlaps TPL DTB in SRAM."""
+    img_end = syms.get("_image_binary_end")
+    bss_start = syms.get("__bss_start")
+    bss_end = syms.get("__bss_end")
+    bss_size = syms.get("__bss_size")
+    dtb_off = None
+    tpl_bin_size = tpl_bin_path.stat().st_size if tpl_bin_path.is_file() else None
+    if tpl_bin_path.is_file() and tpl_dtb_path.is_file():
+        off = tpl_bin_path.read_bytes().find(tpl_dtb_path.read_bytes())
+        if off >= 0:
+            dtb_off = off
+    dtb_vaddr = (tpl_text_base + dtb_off) if dtb_off is not None else None
+    dtb_vend = (dtb_vaddr + dtb_size) if (dtb_vaddr is not None and dtb_size) else None
+
+    overlap = None
+    if bss_start is not None and bss_end is not None and dtb_vaddr is not None and dtb_vend is not None:
+        overlap = max(bss_start, dtb_vaddr) < min(bss_end, dtb_vend)
+
+    expected_padded_size = (
+        nodtb_size + bss_size + dtb_size
+        if (nodtb_size and dtb_size and bss_size is not None)
+        else None
+    )
+    return {
+        "tpl_text_base": tpl_text_base,
+        "image_binary_end": img_end,
+        "bss_start": bss_start,
+        "bss_end": bss_end,
+        "bss_size": bss_size,
+        "dtb_file_offset": dtb_off,
+        "dtb_vaddr": dtb_vaddr,
+        "dtb_vend": dtb_vend,
+        "tpl_bin_size": tpl_bin_size,
+        "expected_padded_size": expected_padded_size,
+        "overlap": overlap,
+    }
+
+
+def parse_fit_load_segments(itb_path: Path) -> list[dict[str, Any]]:
+    """Pure-Python FDT parser extracting /images/* load + data-size segments from u-boot.itb."""
+    if not itb_path.is_file():
+        return []
+    data = itb_path.read_bytes()
+    if len(data) < 40 or struct.unpack(">I", data[:4])[0] != 0xD00DFEED:
+        return []
+    _, _, off_struct, off_strings, _, _, _, _, sz_str, sz_struct = struct.unpack(">10I", data[:40])
+    strings = data[off_strings : off_strings + sz_str]
+    p, end = off_struct, off_struct + sz_struct
+    path: list[str] = []
+    imgs: dict[str, dict[str, Any]] = {}
+    while p + 4 <= end:
+        tok = struct.unpack(">I", data[p : p + 4])[0]
+        p += 4
+        if tok == 1:
+            z = data.index(b"\x00", p)
+            path.append(data[p:z].decode("utf-8", errors="replace"))
+            p = (z + 4) & ~3
+        elif tok == 2:
+            if path:
+                path.pop()
+        elif tok == 3:
+            plen, nameoff = struct.unpack(">II", data[p : p + 8])
+            p += 8
+            z = strings.index(b"\x00", nameoff)
+            pname = strings[nameoff:z].decode("utf-8", errors="replace")
+            pval = data[p : p + plen]
+            p = (p + plen + 3) & ~3
+            clean_path = [seg for seg in path if seg]
+            if len(clean_path) == 2 and clean_path[0] == "images" and pname in ("load", "data-size", "type"):
+                entry = imgs.setdefault(clean_path[1], {"name": clean_path[1]})
+                if pname in ("load", "data-size"):
+                    entry[pname] = struct.unpack(">I", pval)[0] if plen == 4 else (struct.unpack(">Q", pval)[0] if plen == 8 else None)
+                else:
+                    entry[pname] = pval.rstrip(b"\x00").decode("utf-8", errors="replace")
+        elif tok == 9:
+            break
+    out = []
+    for name, info in sorted(imgs.items()):
+        load = info.get("load")
+        size = info.get("data-size") or 0
+        if load is not None:
+            seg_end = load + size
+            overlaps_handoff = max(load, HANDOFF_START) < min(seg_end, HANDOFF_END)
+            out.append({"name": name, "load": load, "size": size, "end": seg_end, "overlaps_handoff": overlaps_handoff})
     return out
 
 
 def decode_aarch64_pctl_lines(lines: list[str]) -> dict[str, Any]:
-    """Decode raw 32-bit AArch64 words for dmb -> str w*, [sp, #*] near phy[957]/ctl[203]."""
+    """Verify AArch64 pctl_start() writes of 0x01000000/0x01000100 after dmb to [sp, #*] near phy[957]/ctl[203]."""
     insn_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\s+")
     parsed = [(i, int(m.group(1), 16)) for i, ln in enumerate(lines) if (m := insn_re.match(ln))]
 
     def is_lsu32_imm(w: int, imm12: int) -> bool:
         return (w & 0xFF800000) == 0xB9000000 and ((w >> 10) & 0xFFF) == imm12
 
+    def is_pctl_const_mov(w: int) -> int | None:
+        # mov w<Rd>, #0x1000000 (0x52a02000 | Rd) or mov w<Rd>, #0x1000100 (0x320883e0 | Rd)
+        if (w & 0xFFFFFFE0) in (0x52A02000, 0x320883E0):
+            return w & 0x1F
+        return None
+
     phy957 = [i for i, (_, w) in enumerate(parsed) if is_lsu32_imm(w, 957)]
     ctl203 = [i for i, (_, w) in enumerate(parsed) if is_lsu32_imm(w, 203)]
-    dmb_sp: list[int] = []
+    dmb_const_sp: list[int] = []
+    seen_stores: set[int] = set()
     for i, (_, w) in enumerate(parsed):
         if (w & 0xFFFFF0FF) == 0xD50330BF:  # any DMB (e.g. dmb sy = 0xd5033fbf)
-            for k in range(1, 4):
-                if i + k < len(parsed) and (parsed[i + k][1] & 0xFFC003E0) == 0xB90003E0:
-                    dmb_sp.append(i + k)
+            const_regs: set[int] = set()
+            for b in range(max(0, i - 2), i):
+                rd = is_pctl_const_mov(parsed[b][1])
+                if rd is not None:
+                    const_regs.add(rd)
+            for k in range(1, 7):
+                if i + k >= len(parsed):
+                    break
+                wk = parsed[i + k][1]
+                if (wk & 0xFFFFF0FF) == 0xD50330BF:
+                    break
+                rd = is_pctl_const_mov(wk)
+                if rd is not None:
+                    const_regs.add(rd)
+                elif (wk & 0xFFC003E0) == 0xB90003E0 and (wk & 0x1F) in const_regs:
+                    if (i + k) not in seen_stores:
+                        seen_stores.add(i + k)
+                        dmb_const_sp.append(i + k)
                     break
 
     anchors = set(phy957) | set(ctl203)
-    pctl_sp = [p for p in dmb_sp if not anchors or any(abs(p - a) <= 80 for a in anchors)]
+    pctl_sp = [p for p in dmb_const_sp if not anchors or any(abs(p - a) <= 80 for a in anchors)]
     keep: set[int] = set()
-    for p in (pctl_sp or dmb_sp):
+    for p in (pctl_sp or dmb_const_sp):
         ln_i = parsed[p][0]
-        keep.update(range(max(0, ln_i - 3), min(len(lines), ln_i + 4)))
+        keep.update(range(max(0, ln_i - 4), min(len(lines), ln_i + 3)))
 
     return {
         "instructions_scanned": len(parsed),
         "phy957_accesses": len(phy957),
         "ctl203_accesses": len(ctl203),
-        "dmb_sp_store_hits": len(dmb_sp),
+        "dmb_sp_store_hits": len(dmb_const_sp),
         "pctl_context_sp_store_hits": len(pctl_sp),
-        "excerpt": [lines[i] for i in sorted(keep)[:48]],
+        "excerpt": [lines[i] for i in sorted(keep)[:56]],
     }
 
 
@@ -159,9 +289,13 @@ def audit_dts_text(dts: Path) -> dict[str, Any]:
         return {"exists": False}
     text = dts.read_text(encoding="utf-8", errors="replace")
     dmc_clk = None
-    if m := re.search(r"^(?P<ind>[ \t]+)dmc(?:@[0-9a-fA-F]+)?\s*\{(.*?)\n(?P=ind)\};", text, re.M | re.S):
-        if mc := re.search(r"clocks\s*=\s*<([^>]+)>;", m.group(2)):
-            dmc_clk = mc.group(1).strip()
+    # Match any node name (dmc, memory-controller, dmc@...) containing rockchip,rk3399-dmc
+    for m in re.finditer(r"^(?P<ind>[ \t]+)[A-Za-z0-9_,-]+(?:@[0-9a-fA-F]+)?\s*\{(.*?)\n(?P=ind)\};", text, re.M | re.S):
+        body = m.group(2)
+        if '"rockchip,rk3399-dmc"' in body:
+            if mc := re.search(r"clocks\s*=\s*<([^>]+)>;", body):
+                dmc_clk = mc.group(1).strip()
+            break
 
     vc_uv: list[str] = []
     if m := re.search(r"^(?P<ind>[ \t]+)DCDC_REG1\s*\{(.*?)\n(?P=ind)\};", text, re.M | re.S):
@@ -196,6 +330,21 @@ def check_subblob(container: Path, needle: Path) -> dict[str, Any]:
         "size": len(nb),
         "sha256": sha256_bytes(nb),
     }
+
+
+def check_spl_identical_except_build_id(base_spl: Path, base_id: str, other_spl: Path, other_id: str) -> dict[str, Any]:
+    """Verify SPL binary is byte-for-byte identical except for the expected LOCALVERSION build-ID string."""
+    if not base_spl.is_file() or not other_spl.is_file():
+        return {"ok": False, "diff_bytes": None, "reason": "missing_file"}
+    b1, b2 = base_spl.read_bytes(), other_spl.read_bytes()
+    if len(b1) != len(b2):
+        return {"ok": False, "diff_bytes": abs(len(b1) - len(b2)), "reason": "size_mismatch"}
+    m1 = b1.replace(base_id.encode(), b"X" * len(base_id)) if base_id else b1
+    m2 = b2.replace(other_id.encode(), b"X" * len(other_id)) if other_id else b2
+    if len(m1) != len(m2):
+        return {"ok": False, "diff_bytes": abs(len(m1) - len(m2)), "reason": "build_id_len_mismatch"}
+    diffs = sum(1 for x, y in zip(m1, m2) if x != y)
+    return {"ok": diffs == 0, "diff_bytes": diffs, "reason": "ok" if diffs == 0 else "non_banner_diff"}
 
 
 def count_bytes(path: Path, token: bytes) -> int:
@@ -249,15 +398,26 @@ def cmd_snapshot_uboot(args: argparse.Namespace) -> int:
         k: cfg.get(k, "unset")
         for k in (
             "CONFIG_FINE3399_DDR_DIAG",
+            "CONFIG_FINE3399_DDR_DIAG_PMIC",
             "CONFIG_FINE3399_BUILD_ID",
-            "CONFIG_RAM_ROCKCHIP_LPDDR4",
-            "CONFIG_RAM_ROCKCHIP_DEBUG",
+            "CONFIG_OF_BOARD_SETUP",
+            "CONFIG_TPL_SEPARATE_BSS",
+            "CONFIG_SPL_SEPARATE_BSS",
+            "CONFIG_BOARD_LATE_INIT",
+            "CONFIG_MISC_INIT_R",
             "CONFIG_OF_SPL_REMOVE_PROPS",
             "CONFIG_TPL_TEXT_BASE",
             "CONFIG_TPL_STACK",
             "CONFIG_TPL_SYS_MALLOC_F_LEN",
+            "CONFIG_SPL_TEXT_BASE",
             "CONFIG_SPL_MAX_SIZE",
             "CONFIG_SPL_SYS_MALLOC_F_LEN",
+            "CONFIG_SPL_BSS_START_ADDR",
+            "CONFIG_SPL_BSS_MAX_SIZE",
+            "CONFIG_SPL_STACK_R_ADDR",
+            "CONFIG_CUSTOM_SYS_INIT_SP_ADDR",
+            "CONFIG_TEXT_BASE",
+            "CONFIG_SYS_FDT_PAD",
         )
     }
 
@@ -265,28 +425,31 @@ def cmd_snapshot_uboot(args: argparse.Namespace) -> int:
         "tpl": inspect_elf(ub / "tpl/u-boot-tpl", readelf),
         "spl": inspect_elf(ub / "spl/u-boot-spl", readelf),
     }
-
-    tpl_span = ((parse_int(cfg.get("CONFIG_TPL_STACK")) or 0xFF8EFFFF) + 1) - (
-        parse_int(cfg.get("CONFIG_TPL_TEXT_BASE")) or 0xFF8C2000
-    )
-    tpl_malloc = parse_int(cfg.get("CONFIG_TPL_SYS_MALLOC_F_LEN")) or parse_int(cfg.get("CONFIG_SYS_MALLOC_F_LEN")) or 0
+    tpl_syms = {**parse_map_symbols(out / "u-boot-tpl.map"), **elfs["tpl"].get("symbols", {})}
+    tpl_text_base = parse_int(cfg.get("CONFIG_TPL_TEXT_BASE")) or 0xFF8C2000
     tpl_nodtb = files["u-boot-tpl-nodtb.bin"]["size"] or 0
     tpl_dtb = files["u-boot-tpl.dtb"]["size"] or 0
     tpl_bin = files["u-boot-tpl.bin"]["size"] or 0
-    tpl_bss = max(elfs["tpl"]["sections"].get(".bss", 0), elfs["tpl"]["bss_span"] or 0)
+    tpl_layout = check_tpl_bss_dtb_layout(
+        tpl_text_base, tpl_nodtb, tpl_dtb, out / "u-boot-tpl.bin", out / "u-boot-tpl.dtb", tpl_syms
+    )
+
+    tpl_span = ((parse_int(cfg.get("CONFIG_TPL_STACK")) or 0xFF8EFFFF) + 1) - tpl_text_base
+    tpl_malloc = parse_int(cfg.get("CONFIG_TPL_SYS_MALLOC_F_LEN")) or parse_int(cfg.get("CONFIG_SYS_MALLOC_F_LEN")) or 0
+    tpl_bss = max(elfs["tpl"]["sections"].get(".bss", 0), tpl_layout["bss_size"] or 0)
     tpl_budget = {
         "sram_span": tpl_span,
         "brom_limit": 0x2E000,
         "brom_headroom": 0x2E000 - (tpl_bin + 4),
         "bss_size": tpl_bss,
         "malloc_f_len": tpl_malloc,
-        "stack_headroom_conservative": tpl_span - (tpl_nodtb + tpl_dtb + tpl_bss + tpl_malloc),
+        "stack_headroom_static_est": tpl_span - (tpl_bin + tpl_malloc),
     }
 
     spl_max = parse_int(cfg.get("CONFIG_SPL_MAX_SIZE")) or 0x40000
     spl_malloc = parse_int(cfg.get("CONFIG_SPL_SYS_MALLOC_F_LEN")) or parse_int(cfg.get("CONFIG_SYS_MALLOC_F_LEN")) or 0
     spl_bin = files["u-boot-spl.bin"]["size"] or 0
-    spl_bss = max(elfs["spl"]["sections"].get(".bss", 0), elfs["spl"]["bss_span"] or 0)
+    spl_bss = elfs["spl"]["sections"].get(".bss", 0)
     spl_budget = {
         "max_size": spl_max,
         "image_headroom": spl_max - spl_bin,
@@ -311,6 +474,8 @@ def cmd_snapshot_uboot(args: argparse.Namespace) -> int:
         "autoconf": {
             "exists": (out / "autoconf.h").is_file(),
             "has_diag": "#define CONFIG_FINE3399_DDR_DIAG 1" in ac_txt,
+            "has_pmic": "#define CONFIG_FINE3399_DDR_DIAG_PMIC 1" in ac_txt,
+            "has_of_board_setup": "#define CONFIG_OF_BOARD_SETUP 1" in ac_txt,
         },
         "build_id": {
             "expected": bid or None,
@@ -320,11 +485,15 @@ def cmd_snapshot_uboot(args: argparse.Namespace) -> int:
         "diag_strings": {
             "tpl_bin": count_bytes(out / "u-boot-tpl.bin", b"[DDR-DIAG]"),
             "spl_bin": count_bytes(out / "u-boot-spl.bin", b"[DDR-DIAG]"),
+            "tpl_pmic_marker": count_bytes(out / "u-boot-tpl.bin", b"stage=tpl_pmic"),
+            "itb_chosen_prop": count_bytes(out / "u-boot.itb", b"fine3399,ddr-diag"),
         },
         "files": files,
         "elfs": elfs,
+        "tpl_layout": tpl_layout,
         "tpl_budget": tpl_budget,
         "spl_budget": spl_budget,
+        "fit_segments": parse_fit_load_segments(out / "u-boot.itb"),
         "dts_audit": dts_audit,
         "parity": parity,
         "pctl_disasm": extract_pctl_disasm(ub / "tpl/u-boot-tpl", objdump, out / "pctl_start.disasm"),
@@ -338,15 +507,21 @@ def fmt_b(v: int | None) -> str:
     return "N/A" if v is None else f"{v:,} B ({v / 1024:.2f} KiB)"
 
 
-def fmt_d(a: int | None, b: int | None) -> str:
-    if a is None or b is None:
-        return "N/A"
-    return f"{b - a:+,} B"
+def fmt_hex(v: int | None) -> str:
+    return "N/A" if v is None else f"0x{v:08x}"
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    dm = json.loads((args.default_dir / "metrics.json").read_text(encoding="utf-8"))
-    om = json.loads((args.diag_dir / "metrics.json").read_text(encoding="utf-8"))
+    variants = [
+        ("diag0-pmic0", args.diag0_dir, False, False),
+        ("diag1-pmic0", args.diag1_pmic0_dir, True, False),
+        ("diag1-pmic1", args.diag1_pmic1_dir, True, True),
+    ]
+    ms: dict[str, dict[str, Any]] = {
+        lbl: json.loads((d / "metrics.json").read_text(encoding="utf-8"))
+        for lbl, d, _, _ in variants
+    }
+    dirs: dict[str, Path] = {lbl: d for lbl, d, _, _ in variants}
 
     kout, ldir = args.kernel_out.resolve(), args.linux_build_dir.resolve()
     kout.mkdir(parents=True, exist_ok=True)
@@ -361,85 +536,159 @@ def cmd_report(args: argparse.Namespace) -> int:
         decompile_dtb(kout / "rk3399-fine3399.dtb", kout / "rk3399-fine3399.dts", shutil.which("dtc"))
         ldtb_audit = audit_dts_text(kout / "rk3399-fine3399.dts")
 
-    kimgs = {n: (ldir / p).stat().st_size if (ldir / p).is_file() else None for n, p in (("Image", "arch/arm64/boot/Image"), ("Image.gz", "arch/arm64/boot/Image.gz"), ("vmlinux", "vmlinux"))}
+    kimgs = {
+        n: (ldir / p).stat().st_size if (ldir / p).is_file() else None
+        for n, p in (("Image", "arch/arm64/boot/Image"), ("Image.gz", "arch/arm64/boot/Image.gz"), ("vmlinux", "vmlinux"))
+    }
 
     failures: list[str] = []
-    if dm["key_config"]["CONFIG_FINE3399_DDR_DIAG"] == "y" or dm["autoconf"]["has_diag"] or dm["diag_strings"]["tpl_bin"] != 0:
-        failures.append("Default (FINE3399_DDR_DIAG=0) unexpectedly contains DDR_DIAG")
-    if om["key_config"]["CONFIG_FINE3399_DDR_DIAG"] != "y" or (om["autoconf"]["exists"] and not om["autoconf"]["has_diag"]) or om["diag_strings"]["tpl_bin"] == 0:
-        failures.append("Diag (FINE3399_DDR_DIAG=1) missing DDR_DIAG in .config/autoconf.h/u-boot-tpl.bin")
-    if dm["files"]["u-boot-tpl.bin"]["sha256"] == om["files"]["u-boot-tpl.bin"]["sha256"]:
-        failures.append("Default and Diag u-boot-tpl.bin SHA-256 identical (isolation failure)")
+    for lbl, _, exp_diag, exp_pmic in variants:
+        m = ms[lbl]
+        kc, ac, ds = m["key_config"], m["autoconf"], m["diag_strings"]
+        if (kc["CONFIG_FINE3399_DDR_DIAG"] == "y") != exp_diag or ac["has_diag"] != exp_diag:
+            failures.append(f"{lbl}: CONFIG_FINE3399_DDR_DIAG mismatch (expected {exp_diag})")
+        if (kc["CONFIG_FINE3399_DDR_DIAG_PMIC"] == "y") != exp_pmic or ac["has_pmic"] != exp_pmic:
+            failures.append(f"{lbl}: CONFIG_FINE3399_DDR_DIAG_PMIC mismatch (expected {exp_pmic})")
+        if (kc["CONFIG_OF_BOARD_SETUP"] == "y") != exp_diag or ac["has_of_board_setup"] != exp_diag:
+            failures.append(f"{lbl}: CONFIG_OF_BOARD_SETUP mismatch (expected {exp_diag})")
+        if (ds["tpl_bin"] > 0) != exp_diag:
+            failures.append(f"{lbl}: u-boot-tpl.bin [DDR-DIAG] count={ds['tpl_bin']} (expected diag={exp_diag})")
+        if ds["spl_bin"] != 0:
+            failures.append(f"{lbl}: u-boot-spl.bin unexpectedly contains [DDR-DIAG] ({ds['spl_bin']})")
+        if (ds["tpl_pmic_marker"] > 0) != exp_pmic:
+            failures.append(f"{lbl}: u-boot-tpl.bin stage=tpl_pmic count={ds['tpl_pmic_marker']} (expected pmic={exp_pmic})")
+        if (ds["itb_chosen_prop"] > 0) != exp_diag:
+            failures.append(f"{lbl}: u-boot.itb fine3399,ddr-diag count={ds['itb_chosen_prop']} (expected diag={exp_diag})")
 
-    for lbl, m in (("default", dm), ("diag", om)):
+        # Hard TPL .bss vs DTB non-overlap checks
+        lay = m["tpl_layout"]
+        if kc["CONFIG_TPL_SEPARATE_BSS"] != "n" or kc["CONFIG_SPL_SEPARATE_BSS"] != "y":
+            failures.append(f"{lbl}: expected TPL_SEPARATE_BSS=n and SPL_SEPARATE_BSS=y, got TPL={kc['CONFIG_TPL_SEPARATE_BSS']} SPL={kc['CONFIG_SPL_SEPARATE_BSS']}")
+        if lay["bss_size"] is None or lay["overlap"] is not False:
+            failures.append(f"{lbl}: TPL .bss/DTB overlap or missing __bss_size: {lay}")
+        if lay["dtb_vaddr"] is None or lay["bss_end"] is None or lay["dtb_vaddr"] < lay["bss_end"]:
+            failures.append(f"{lbl}: TPL DTB vaddr {fmt_hex(lay['dtb_vaddr'])} < __bss_end {fmt_hex(lay['bss_end'])}")
+        if lay["expected_padded_size"] != lay["tpl_bin_size"]:
+            failures.append(f"{lbl}: u-boot-tpl.bin size {lay['tpl_bin_size']} != nodtb+bss+dtb {lay['expected_padded_size']}")
+
         bid = m["build_id"]
         if bid["expected"] and (not bid["in_tpl_bin"] or not bid["in_rockchip_bin"]):
-            failures.append(f"Build ID '{bid['expected']}' missing in packed binary ({lbl})")
+            failures.append(f"{lbl}: build_id '{bid['expected']}' missing in packed binary")
         for chk in m["parity"]:
             if chk["status"] != "MATCH":
-                failures.append(f"Packed parity failed ({lbl}): {chk['needle']} in {chk['container']} -> {chk['status']}")
-        if m["tpl_budget"]["brom_headroom"] <= 0 or m["tpl_budget"]["stack_headroom_conservative"] < 8192:
-            failures.append(f"TPL headroom insufficient ({lbl}): {m['tpl_budget']}")
+                failures.append(f"{lbl}: packed parity failed ({chk['needle']} in {chk['container']} -> {chk['status']})")
+        for seg in m["fit_segments"]:
+            if seg["overlaps_handoff"]:
+                failures.append(f"{lbl}: FIT segment {seg['name']} overlaps [0x001f0000, 0x001f1000)")
+        if m["tpl_budget"]["brom_headroom"] <= 0 or m["tpl_budget"]["stack_headroom_static_est"] < 8192:
+            failures.append(f"{lbl}: TPL headroom insufficient: {m['tpl_budget']}")
         if m["spl_budget"]["image_headroom"] <= 0:
-            failures.append(f"SPL exceeds SPL_MAX_SIZE ({lbl}): {m['spl_budget']}")
+            failures.append(f"{lbl}: SPL exceeds SPL_MAX_SIZE: {m['spl_budget']}")
 
+    # Cross-variant isolation & SPL byte-identity checks
+    tpl_shas = {ms[lbl]["files"]["u-boot-tpl.bin"]["sha256"] for lbl, _, _, _ in variants}
+    if len(tpl_shas) != 3:
+        failures.append("Expected 3 distinct u-boot-tpl.bin SHA-256 hashes across diag0/diag1-pmic0/diag1-pmic1")
+
+    spl_iso: dict[str, dict[str, Any]] = {}
+    base_id = ms["diag0-pmic0"]["build_id"]["expected"] or ""
+    for other in ("diag1-pmic0", "diag1-pmic1"):
+        res = check_spl_identical_except_build_id(
+            dirs["diag0-pmic0"] / "u-boot-spl-nodtb.bin",
+            base_id,
+            dirs[other] / "u-boot-spl-nodtb.bin",
+            ms[other]["build_id"]["expected"] or "",
+        )
+        spl_iso[other] = res
+        if not res["ok"]:
+            failures.append(f"SPL isolation failed ({other} vs diag0-pmic0): {res}")
+
+    # Kernel & Linux DTB checks
     req_ksyms = ("CONFIG_IKCONFIG", "CONFIG_IKCONFIG_PROC", "CONFIG_MEMTEST", "CONFIG_ROCKCHIP_VOP", "CONFIG_STAGING", "CONFIG_NVME_HWMON")
     for s in req_ksyms:
         if lcfg.get(s) != "y":
             failures.append(f"Linux .config missing {s}=y")
+    if not ldtb_audit.get("exists"):
+        failures.append("Linux rk3399-fine3399.dtb missing (UNVERIFIED)")
 
+    d0, d1, p1 = ms["diag0-pmic0"], ms["diag1-pmic0"], ms["diag1-pmic1"]
     out: list[str] = [
-        "========================================================================",
-        f"Fine3399 Stage-1 Board Audit Report  |  Status: {'PASS' if not failures else 'FAIL'}",
-        "========================================================================",
+        "========================================================================================================",
+        f"Fine3399 Stage-2 Board Audit Report (3-Variant)  |  Status: {'PASS' if not failures else 'FAIL'}",
+        "========================================================================================================",
     ]
     if failures:
         out.extend([f"  FAIL: {f}" for f in failures])
 
-    out.extend(["", "## 1. U-Boot Default (diag=0) vs Diag (diag=1) Sizes & SRAM/SPL Budget", f"{'Metric':<38} {'Default (0)':>22} {'Diag (1)':>22} {'Delta':>12}", "-" * 96])
-    row = lambda k, a, b: out.append(f"{k:<38} {fmt_b(a):>22} {fmt_b(b):>22} {fmt_d(a, b):>12}")
-    for f in ("u-boot-tpl-nodtb.bin", "u-boot-tpl.dtb", "u-boot-tpl.bin", "u-boot-spl-nodtb.bin", "u-boot-spl.dtb", "u-boot-spl.bin", "u-boot.dtb", "idbloader.img", "u-boot.itb", "u-boot-rockchip.bin"):
-        row(f, dm["files"][f]["size"], om["files"][f]["size"])
+    out.extend([
+        "",
+        "## 1. U-Boot 3-Variant Sizes & SRAM/SPL Budget (static estimates; runtime stack peak unmeasured)",
+        f"{'Metric':<40} {'diag0-pmic0':>20} {'diag1-pmic0':>20} {'diag1-pmic1':>20}",
+        "-" * 104,
+    ])
+    row3 = lambda k, a, b, c: out.append(f"{k:<40} {fmt_b(a):>20} {fmt_b(b):>20} {fmt_b(c):>20}")
+    for f in ("u-boot-tpl-nodtb.bin", "u-boot-tpl.dtb", "u-boot-tpl.bin", "u-boot-spl.bin", "u-boot.dtb", "idbloader.img", "u-boot.itb", "u-boot-rockchip.bin"):
+        row3(f, d0["files"][f]["size"], d1["files"][f]["size"], p1["files"][f]["size"])
     for sec in (".text", ".rodata", ".data", ".bss"):
-        row(f"TPL ELF {sec}", dm["elfs"]["tpl"]["sections"].get(sec), om["elfs"]["tpl"]["sections"].get(sec))
-    for k, t in (("brom_headroom", "TPL BootROM headroom (0x2e000)"), ("malloc_f_len", "TPL early malloc_f"), ("stack_headroom_conservative", "TPL stack headroom (conservative)")):
-        row(t, dm["tpl_budget"][k], om["tpl_budget"][k])
-    for k, t in (("image_headroom", "SPL image headroom (SPL_MAX_SIZE)"), ("bss_size", "SPL ELF .bss"), ("malloc_f_len", "SPL early malloc_f")):
-        row(t, dm["spl_budget"][k], om["spl_budget"][k])
+        row3(f"TPL ELF {sec}", d0["elfs"]["tpl"]["sections"].get(sec), d1["elfs"]["tpl"]["sections"].get(sec), p1["elfs"]["tpl"]["sections"].get(sec))
+    row3("TPL BootROM headroom (0x2e000)", d0["tpl_budget"]["brom_headroom"], d1["tpl_budget"]["brom_headroom"], p1["tpl_budget"]["brom_headroom"])
+    row3("TPL early malloc_f", d0["tpl_budget"]["malloc_f_len"], d1["tpl_budget"]["malloc_f_len"], p1["tpl_budget"]["malloc_f_len"])
+    row3("TPL stack headroom (static est)", d0["tpl_budget"]["stack_headroom_static_est"], d1["tpl_budget"]["stack_headroom_static_est"], p1["tpl_budget"]["stack_headroom_static_est"])
+    row3("SPL image headroom (SPL_MAX_SIZE)", d0["spl_budget"]["image_headroom"], d1["spl_budget"]["image_headroom"], p1["spl_budget"]["image_headroom"])
+
+    out.extend(["", "## 2. TPL .bss vs TPL DTB Non-Overlap & SPL Byte-Isolation"])
+    for lbl, _, _, _ in variants:
+        l = ms[lbl]["tpl_layout"]
+        kc = ms[lbl]["key_config"]
+        out.append(
+            f"  [{lbl:<11}] TPL_SEP_BSS={kc['CONFIG_TPL_SEPARATE_BSS']} SPL_SEP_BSS={kc['CONFIG_SPL_SEPARATE_BSS']} "
+            f"bss=[{fmt_hex(l['bss_start'])}, {fmt_hex(l['bss_end'])}) (__bss_size={l['bss_size']}) "
+            f"dtb=[{fmt_hex(l['dtb_vaddr'])}, {fmt_hex(l['dtb_vend'])}) overlap={l['overlap']}"
+        )
+    for other, res in spl_iso.items():
+        out.append(f"  [SPL iso    ] {other} vs diag0-pmic0 (excluding build-ID banner): ok={res['ok']} diff_bytes={res['diff_bytes']} ({res['reason']})")
+
+    out.extend(["", "## 3. Isolation, Build Identity & Packed Image Manifest"])
+    for lbl, _, _, _ in variants:
+        m = ms[lbl]
+        out.append(
+            f"  [{lbl:<11}] id={m['build_id']['expected']} tpl_hits={m['diag_strings']} "
+            f"tpl_sha={(m['files']['u-boot-tpl.bin']['sha256'] or 'N/A')[:16]} "
+            f"img_sha={(m['files']['u-boot-rockchip.bin']['sha256'] or 'N/A')[:16]}"
+        )
+
+    out.extend(["", "## 4. FIT Load Segments vs Handoff Slot [0x001f0000, 0x001f1000)"])
+    for seg in d1["fit_segments"]:
+        out.append(f"  {seg['name']:<10} [{fmt_hex(seg['load'])}, {fmt_hex(seg['end'])}) size={seg['size']:>9,} B overlaps_handoff={seg['overlaps_handoff']}")
 
     out.extend([
         "",
-        "## 2. Isolation, Build Identity & Key Config",
-        f"  default: diag_hits={dm['diag_strings']} autoconf={dm['autoconf']} build_id={dm['build_id']} tpl_sha={(dm['files']['u-boot-tpl.bin']['sha256'] or 'N/A')[:16]}",
-        f"  diag:    diag_hits={om['diag_strings']} autoconf={om['autoconf']} build_id={om['build_id']} tpl_sha={(om['files']['u-boot-tpl.bin']['sha256'] or 'N/A')[:16]}",
-        f"  OF_SPL_REMOVE_PROPS={dm['key_config']['CONFIG_OF_SPL_REMOVE_PROPS']}",
-        "",
-        "## 3. Stage DTB Audit (Default + Linux)",
+        "## 5. Stage DTB Audit (diag0-pmic0 + Linux)",
         f"{'Stage':<8} {'i2c0':<6} {'rk808':<6} {'vdd_ctr':<8} {'vdd_log':<8} {'dmc':<6} Details",
-        "-" * 96,
+        "-" * 104,
     ])
-    for st, info in (("TPL", dm["dts_audit"]["tpl"]), ("SPL", dm["dts_audit"]["spl"]), ("Proper", dm["dts_audit"]["proper"]), ("Linux", ldtb_audit)):
+    for st, info in (("TPL", d0["dts_audit"]["tpl"]), ("SPL", d0["dts_audit"]["spl"]), ("Proper", d0["dts_audit"]["proper"]), ("Linux", ldtb_audit)):
         if not info.get("exists"):
-            out.append(f"{st:<8} MISSING")
+            out.append(f"{st:<8} UNVERIFIED (MISSING)")
         else:
             out.append(f"{st:<8} {str(info['has_i2c0']):<6} {str(info['has_rk808']):<6} {str(info['has_vdd_center']):<8} {str(info['has_vdd_log']):<8} {str(info['has_dmc']):<6} dmc_clocks=<{info['dmc_clocks']}> vdd_center={info['vdd_center_uv']}")
 
-    out.extend(["", "## 4. Packed Binary vs Standalone DTB Parity"])
-    for lbl, m in (("default", dm), ("diag", om)):
-        for c in m["parity"]:
+    out.extend(["", "## 6. Packed Binary vs Standalone DTB Parity (All 3 Variants)"])
+    for lbl, _, _, _ in variants:
+        for c in ms[lbl]["parity"]:
             off = f"0x{c['offset']:x}" if c["offset"] is not None else "N/A"
-            out.append(f"  [{lbl:<7}] {c['status']:<8} {c['needle']:<16} in {c['container']:<20} off={off:<10} sha={(c['sha256'] or 'N/A')[:12]}")
+            out.append(f"  [{lbl:<11}] {c['status']:<8} {c['needle']:<16} in {c['container']:<20} off={off:<10} sha={(c['sha256'] or 'N/A')[:12]}")
 
-    pd = dm["pctl_disasm"]
+    pd = d0["pctl_disasm"]
     out.extend([
         "",
-        "## 5. pctl_start() Disassembly Audit (uboot-default/pctl_start.disasm)",
-        f"  symbols={pd.get('matched_symbols')} scanned={pd.get('instructions_scanned', 0)} phy957={pd.get('phy957_accesses', 0)} ctl203={pd.get('ctl203_accesses', 0)} dmb_sp_stores={pd.get('dmb_sp_store_hits', 0)} pctl_ctx_sp_stores={pd.get('pctl_context_sp_store_hits', 0)}",
+        "## 7. pctl_start() Disassembly Audit (uboot-diag0-pmic0/pctl_start.disasm)",
+        f"  symbols={pd.get('matched_symbols')} scanned={pd.get('instructions_scanned', 0)} phy957={pd.get('phy957_accesses', 0)} ctl203={pd.get('ctl203_accesses', 0)} dmb_const_sp_stores={pd.get('dmb_sp_store_hits', 0)} pctl_ctx_sp_stores={pd.get('pctl_context_sp_store_hits', 0)}",
     ])
-    for ex in pd.get("excerpt", [])[:24]:
+    for ex in pd.get("excerpt", [])[:32]:
         out.append(f"    {ex}")
 
-    out.extend(["", "## 6. Linux 6.12 Effective Config & Kernel Sizes"])
+    out.extend(["", "## 8. Linux 6.12 Effective Config & Kernel Sizes"])
     out.append("  " + " ".join(f"{s}={lcfg.get(s, 'unset')}" for s in req_ksyms))
     out.append("  " + " | ".join(f"{n}={fmt_b(sz)}" for n, sz in kimgs.items()))
 
@@ -460,8 +709,9 @@ def main() -> int:
     s1.add_argument("--expected-build-id", default=None)
     s1.add_argument("--label", required=True)
     s2 = sub.add_parser("report")
-    s2.add_argument("--default-dir", required=True, type=Path)
-    s2.add_argument("--diag-dir", required=True, type=Path)
+    s2.add_argument("--diag0-dir", required=True, type=Path)
+    s2.add_argument("--diag1-pmic0-dir", required=True, type=Path)
+    s2.add_argument("--diag1-pmic1-dir", required=True, type=Path)
     s2.add_argument("--kernel-out", required=True, type=Path)
     s2.add_argument("--linux-build-dir", required=True, type=Path)
     s2.add_argument("--linux-dtb", type=Path, default=None)
