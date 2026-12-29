@@ -198,18 +198,34 @@ class RepoContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dtb = root / "u-boot-tpl.dtb"
+            tpl_nodtb = root / "u-boot-tpl-nodtb.bin"
             tpl_bin = root / "u-boot-tpl.bin"
             dtb.write_bytes(b"\xd0\x0d\xfe\xedDTBPAYLOAD")
+            # AArch64 fdtdec_setup at 0xFF8C2000: adrp x0, 0xFF8C2000; add x0, x0, #0x38; str x0, [x18, #0x10]; ret
+            tpl_nodtb.write_bytes(
+                b"\x00\x00\x00\x90"  # adrp x0, 0xff8c2000
+                b"\x00\xe0\x00\x91"  # add  x0, x0, #0x38 -> 0xff8c2038
+                b"\x40\x0a\x00\xf9"  # str  x0, [x18, #0x10]
+                b"\xc0\x03\x5f\xd6"  # ret
+                + b"\x00" * 16
+            )
             # Overlapping layout (SEPARATE_BSS bug: no padding between nodtb and dtb)
-            tpl_bin.write_bytes(b"N" * 32 + dtb.read_bytes())
-            syms = {"_image_binary_end": 0xFF8C2020, "__bss_start": 0xFF8C2020, "__bss_end": 0xFF8C2038, "__bss_size": 0x18}
-            bad = iba.check_tpl_bss_dtb_layout(0xFF8C2000, 32, len(dtb.read_bytes()), tpl_bin, dtb, syms)
+            tpl_bin.write_bytes(tpl_nodtb.read_bytes() + dtb.read_bytes())
+            syms = {
+                "_image_binary_end": 0xFF8C2020,
+                "__bss_start": 0xFF8C2020,
+                "__bss_end": 0xFF8C2038,
+                "__bss_size": 0x18,
+                "fdtdec_setup": 0xFF8C2000,
+            }
+            bad = iba.check_tpl_bss_dtb_layout(0xFF8C2000, 32, len(dtb.read_bytes()), tpl_nodtb, tpl_bin, dtb, syms)
             self.assertTrue(bad["overlap"])
             # Properly padded layout (__bss_size zeros before dtb)
-            tpl_bin.write_bytes(b"N" * 32 + b"\x00" * 0x18 + dtb.read_bytes())
-            good = iba.check_tpl_bss_dtb_layout(0xFF8C2000, 32, len(dtb.read_bytes()), tpl_bin, dtb, syms)
+            tpl_bin.write_bytes(tpl_nodtb.read_bytes() + b"\x00" * 0x18 + dtb.read_bytes())
+            good = iba.check_tpl_bss_dtb_layout(0xFF8C2000, 32, len(dtb.read_bytes()), tpl_nodtb, tpl_bin, dtb, syms)
             self.assertFalse(good["overlap"])
             self.assertEqual(good["dtb_vaddr"], 0xFF8C2038)
+            self.assertEqual(good["fdtdec_vaddr"], 0xFF8C2038)
 
             # SPL isolation check (identical except build-ID banner)
             s0, s1 = root / "spl0.bin", root / "spl1.bin"

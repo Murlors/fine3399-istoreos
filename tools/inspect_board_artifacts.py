@@ -72,7 +72,7 @@ def inspect_elf(elf: Path, readelf: str | None) -> dict[str, Any]:
         if m and m.group(1) in (".text", ".rodata", ".data", "__u_boot_list", ".bss"):
             out["sections"][m.group(1)] = int(m.group(2), 16)
     sres = subprocess.run([readelf, "-sW", str(elf)], capture_output=True, text=True)
-    want = ("_image_binary_end", "__bss_start", "__bss_end", "__bss_size")
+    want = ("_image_binary_end", "__bss_start", "__bss_end", "__bss_size", "fdtdec_setup")
     for line in sres.stdout.splitlines() if sres.returncode == 0 else ():
         parts = line.split()
         if len(parts) >= 8 and parts[-1] in want:
@@ -87,17 +87,74 @@ def parse_map_symbols(map_path: Path) -> dict[str, int]:
     syms: dict[str, int] = {}
     if not map_path.is_file():
         return syms
-    sym_re = re.compile(r"^\s+0x([0-9a-fA-F]+)\s+(_image_binary_end|__bss_start|__bss_end|__bss_size)\s*=")
+    assign_re = re.compile(r"^\s+0x([0-9a-fA-F]+)\s+(_image_binary_end|__bss_start|__bss_end|__bss_size)\s*=")
+    fn_re = re.compile(r"^\s+0x([0-9a-fA-F]+)\s+(fdtdec_setup)\s*$")
     for line in map_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if m := sym_re.match(line):
+        if m := assign_re.match(line):
+            syms[m.group(2)] = int(m.group(1), 16)
+        elif m := fn_re.match(line):
             syms[m.group(2)] = int(m.group(1), 16)
     return syms
+
+
+def decode_fdtdec_fdt_blob_vaddr(tpl_nodtb_path: Path, tpl_text_base: int, fdtdec_addr: int | None) -> int | None:
+    """Decode AArch64 fdtdec_setup() to find the FDT address stored into gd->fdt_blob ([x18, #0x10])."""
+    if fdtdec_addr is None or not tpl_nodtb_path.is_file():
+        return None
+    raw = tpl_nodtb_path.read_bytes()
+    off = fdtdec_addr - tpl_text_base
+    if off < 0 or off + 4 > len(raw):
+        return None
+    regs: dict[int, int] = {}
+    for k in range(48):
+        pos = off + k * 4
+        if pos + 4 > len(raw):
+            break
+        pc = fdtdec_addr + k * 4
+        w = struct.unpack_from("<I", raw, pos)[0]
+        if w == 0xD65F03C0:  # ret
+            break
+        if (w & 0x9F000000) == 0x90000000:  # adrp x<Rd>, page
+            imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 0x3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            regs[w & 0x1F] = (pc & ~0xFFF) + (imm << 12)
+        elif (w & 0x9F000000) == 0x10000000:  # adr x<Rd>, addr
+            imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 0x3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            regs[w & 0x1F] = pc + imm
+        elif (w & 0xFF800000) == 0x91000000:  # add x<Rd>, x<Rn>, #imm12{, lsl #12}
+            rn, rd = (w >> 5) & 0x1F, w & 0x1F
+            if rn != 31 and rn in regs:
+                val = ((w >> 10) & 0xFFF) << (12 if ((w >> 22) & 1) else 0)
+                regs[rd] = regs[rn] + val
+        elif (w & 0xFFE0FFE0) == 0xAA0003E0:  # mov x<Rd>, x<Rm> (orr xRd, xzr, xRm)
+            rm, rd = (w >> 16) & 0x1F, w & 0x1F
+            if rm in regs:
+                regs[rd] = regs[rm]
+        elif (w & 0xFFFFFFE0) == 0xF9000A40:  # str x<Rt>, [x18, #0x10] (gd->fdt_blob)
+            rt = w & 0x1F
+            if rt in regs:
+                return regs[rt]
+        elif (w & 0xFFC003E0) == 0xA9000240:  # stp x<Rt>, x<Rt2>, [x18, #imm]
+            imm7 = (w >> 15) & 0x7F
+            if imm7 & 0x40:
+                imm7 -= 0x80
+            byte_off = imm7 * 8
+            rt, rt2 = w & 0x1F, (w >> 10) & 0x1F
+            if byte_off == 0x10 and rt in regs:
+                return regs[rt]
+            if byte_off == 0x08 and rt2 in regs:
+                return regs[rt2]
+    return None
 
 
 def check_tpl_bss_dtb_layout(
     tpl_text_base: int,
     nodtb_size: int,
     dtb_size: int,
+    tpl_nodtb_path: Path,
     tpl_bin_path: Path,
     tpl_dtb_path: Path,
     syms: dict[str, int],
@@ -107,6 +164,8 @@ def check_tpl_bss_dtb_layout(
     bss_start = syms.get("__bss_start")
     bss_end = syms.get("__bss_end")
     bss_size = syms.get("__bss_size")
+    fdtdec_setup_addr = syms.get("fdtdec_setup")
+    fdtdec_vaddr = decode_fdtdec_fdt_blob_vaddr(tpl_nodtb_path, tpl_text_base, fdtdec_setup_addr)
     dtb_off = None
     tpl_bin_size = tpl_bin_path.stat().st_size if tpl_bin_path.is_file() else None
     if tpl_bin_path.is_file() and tpl_dtb_path.is_file():
@@ -134,6 +193,8 @@ def check_tpl_bss_dtb_layout(
         "dtb_file_offset": dtb_off,
         "dtb_vaddr": dtb_vaddr,
         "dtb_vend": dtb_vend,
+        "fdtdec_setup_addr": fdtdec_setup_addr,
+        "fdtdec_vaddr": fdtdec_vaddr,
         "tpl_bin_size": tpl_bin_size,
         "expected_padded_size": expected_padded_size,
         "overlap": overlap,
@@ -431,7 +492,7 @@ def cmd_snapshot_uboot(args: argparse.Namespace) -> int:
     tpl_dtb = files["u-boot-tpl.dtb"]["size"] or 0
     tpl_bin = files["u-boot-tpl.bin"]["size"] or 0
     tpl_layout = check_tpl_bss_dtb_layout(
-        tpl_text_base, tpl_nodtb, tpl_dtb, out / "u-boot-tpl.bin", out / "u-boot-tpl.dtb", tpl_syms
+        tpl_text_base, tpl_nodtb, tpl_dtb, out / "u-boot-tpl-nodtb.bin", out / "u-boot-tpl.bin", out / "u-boot-tpl.dtb", tpl_syms
     )
 
     tpl_span = ((parse_int(cfg.get("CONFIG_TPL_STACK")) or 0xFF8EFFFF) + 1) - tpl_text_base
@@ -568,6 +629,10 @@ def cmd_report(args: argparse.Namespace) -> int:
             failures.append(f"{lbl}: TPL .bss/DTB overlap or missing __bss_size: {lay}")
         if lay["dtb_vaddr"] is None or lay["bss_end"] is None or lay["dtb_vaddr"] < lay["bss_end"]:
             failures.append(f"{lbl}: TPL DTB vaddr {fmt_hex(lay['dtb_vaddr'])} < __bss_end {fmt_hex(lay['bss_end'])}")
+        if lay.get("fdtdec_vaddr") is None or lay["fdtdec_vaddr"] != lay["dtb_vaddr"] or lay["fdtdec_vaddr"] != lay["bss_end"]:
+            failures.append(
+                f"{lbl}: fdtdec_setup() FDT vaddr {fmt_hex(lay.get('fdtdec_vaddr'))} != dtb_vaddr {fmt_hex(lay['dtb_vaddr'])} / __bss_end {fmt_hex(lay['bss_end'])}"
+            )
         if lay["expected_padded_size"] != lay["tpl_bin_size"]:
             failures.append(f"{lbl}: u-boot-tpl.bin size {lay['tpl_bin_size']} != nodtb+bss+dtb {lay['expected_padded_size']}")
 
@@ -643,7 +708,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         out.append(
             f"  [{lbl:<11}] TPL_SEP_BSS={kc['CONFIG_TPL_SEPARATE_BSS']} SPL_SEP_BSS={kc['CONFIG_SPL_SEPARATE_BSS']} "
             f"bss=[{fmt_hex(l['bss_start'])}, {fmt_hex(l['bss_end'])}) (__bss_size={l['bss_size']}) "
-            f"dtb=[{fmt_hex(l['dtb_vaddr'])}, {fmt_hex(l['dtb_vend'])}) overlap={l['overlap']}"
+            f"dtb=[{fmt_hex(l['dtb_vaddr'])}, {fmt_hex(l['dtb_vend'])}) fdtdec={fmt_hex(l.get('fdtdec_vaddr'))} overlap={l['overlap']}"
         )
     for other, res in spl_iso.items():
         out.append(f"  [SPL iso    ] {other} vs diag0-pmic0 (excluding build-ID banner): ok={res['ok']} diff_bytes={res['diff_bytes']} ({res['reason']})")
@@ -651,10 +716,15 @@ def cmd_report(args: argparse.Namespace) -> int:
     out.extend(["", "## 3. Isolation, Build Identity & Packed Image Manifest"])
     for lbl, _, _, _ in variants:
         m = ms[lbl]
+        bid = m["build_id"]["expected"] or lbl
+        img_sz = m["files"]["u-boot-rockchip.bin"]["size"]
+        img_sha = m["files"]["u-boot-rockchip.bin"]["sha256"] or "N/A"
         out.append(
-            f"  [{lbl:<11}] id={m['build_id']['expected']} tpl_hits={m['diag_strings']} "
-            f"tpl_sha={(m['files']['u-boot-tpl.bin']['sha256'] or 'N/A')[:16]} "
-            f"img_sha={(m['files']['u-boot-rockchip.bin']['sha256'] or 'N/A')[:16]}"
+            f"  [{lbl:<11}] id={bid} tpl_hits={m['diag_strings']} "
+            f"tpl_sha={(m['files']['u-boot-tpl.bin']['sha256'] or 'N/A')[:16]}"
+        )
+        out.append(
+            f"                file=fine3399-rk3399-u-boot-rockchip-{bid}.bin size={fmt_b(img_sz)} sha256={img_sha}"
         )
 
     out.extend(["", "## 4. FIT Load Segments vs Handoff Slot [0x001f0000, 0x001f1000)"])

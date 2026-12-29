@@ -293,6 +293,8 @@ fi
 if [ "$BOARD_ONLY" -eq 1 ] || [ "$SKIP_FAST_FAIL" -eq 0 ]; then
 	run_make "Board stage 1/3: Linux 6.12 kernel, DTS, and rockchip kmods" \
 		target/linux/compile
+	run_make "Board stage 1b/3: Fine3399 Linux DTB (image-rk3399-fine3399.dtb)" \
+		target/linux/dtb
 
 	# Verify RK3399 VOP1 actually made it into the kernel config and rockchipdrm.ko
 	# (guards against stale tmp/info/.packageinfo-kernel_linux dropping CONFIG_ROCKCHIP_VOP=y).
