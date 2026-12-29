@@ -161,5 +161,57 @@ class RepoContractTests(unittest.TestCase):
         if node:
             subprocess.run([node, "--check", str(luci_dir / "files/www/luci-static/resources/view/fine3399-lcd/config.js")], check=True)
 
+    def test_board_artifact_inspector_logic(self) -> None:
+        """Verify AArch64 pctl_start decoder (real eMMC opcodes), subblob parity, and DTS audit."""
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import inspect_board_artifacts as iba  # type: ignore[import-not-found]
+
+        sample_disasm = [
+            "    8b78:\t52a02000 \tmov\tw0, #0x1000000",
+            "    8b7c:\td5033fbf \tdmb\tsy",
+            "    8b80:\tb900a3e0 \tstr\tw0, [sp, #160]",
+            "    8b84:\tb94ef661 \tldr\tw1, [x19, #3828]",
+            "    8ba4:\tb9432ea2 \tldr\tw2, [x21, #812]",
+            "    8ba8:\t320883e0 \tmov\tw0, #0x1000100",
+            "    8bac:\td5033fbf \tdmb\tsy",
+            "    8bb0:\tb900a3e0 \tstr\tw0, [sp, #160]",
+            "    8c1c:\t52a02000 \tmov\tw0, #0x1000000",
+            "    8c20:\td5033fbf \tdmb\tsy",
+            "    8c24:\tb900abe0 \tstr\tw0, [sp, #168]",
+            "    8c50:\t320883e0 \tmov\tw0, #0x1000100",
+            "    8c54:\td5033fbf \tdmb\tsy",
+            "    8c58:\tb900abe0 \tstr\tw0, [sp, #168]",
+        ]
+        decoded = iba.decode_aarch64_pctl_lines(sample_disasm)
+        self.assertEqual(decoded["pctl_context_sp_store_hits"], 4)
+        self.assertEqual(decoded["phy957_accesses"], 1)
+        self.assertEqual(decoded["ctl203_accesses"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dtb = root / "u-boot-tpl.dtb"
+            img = root / "u-boot-rockchip.bin"
+            dtb.write_bytes(b"\xd0\x0d\xfe\xedDTB")
+            img.write_bytes(b"HDR" + dtb.read_bytes() + b"TAIL")
+            self.assertEqual(iba.check_subblob(img, dtb)["status"], "MATCH")
+            img.write_bytes(b"CORRUPTED")
+            self.assertEqual(iba.check_subblob(img, dtb)["status"], "MISMATCH")
+
+            dts = root / "sample.dts"
+            dts.write_text(
+                "/ {\n\tdmc {\n\t\tcompatible = \"rockchip,rk3399-dmc\";\n\t\tclocks = <0x02 0xa8>;\n\t};\n"
+                "\ti2c@ff3c0000 {\n\t\tpmic@1b {\n\t\t\tDCDC_REG1 {\n"
+                "\t\t\t\tregulator-name = \"vdd_center\";\n"
+                "\t\t\t\tregulator-min-microvolt = <0xe7ef0>;\n"
+                "\t\t\t\tregulator-state-mem {\n\t\t\t\t};\n"
+                "\t\t\t};\n\t\t};\n\t};\n};\n",
+                encoding="utf-8",
+            )
+            audit = iba.audit_dts_text(dts)
+            self.assertTrue(audit["has_i2c0"] and audit["has_rk808"] and audit["has_vdd_center"] and audit["has_dmc"])
+            self.assertEqual(audit["dmc_clocks"], "0x02 0xa8")
+            self.assertIn("regulator-min-microvolt=0xe7ef0(950000uV)", audit["vdd_center_uv"])
+
+
 if __name__ == "__main__":
     unittest.main()
