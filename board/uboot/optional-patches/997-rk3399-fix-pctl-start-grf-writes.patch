@@ -1,0 +1,56 @@
+From: Fine3399 iStoreOS Maintainers
+Subject: [PATCH] ram: rk3399: fix pctl_start GRF_DDRC{0,1}_CON0 pointer bug
+
+OPTIONAL / UNAPPLIED CANDIDATE PATCH (Stage 3 A/B comparison only).
+Do NOT place in board/uboot/patches/ during Stage 1 observation builds.
+
+In drivers/ram/rockchip/sdram_rk3399.c:pctl_start(), ddrc0_con_0 and
+ddrc1_con_0 are already pointers returned by get_ddrc0_con() pointing to
+GRF_DDRC0_CON0 (0xff77e380) and GRF_DDRC1_CON0 (0xff77e388). Taking
+their address (&ddrc0_con_0 / &ddrc1_con_0) caused all four writel()
+calls to write 0x01000000 / 0x01000100 to local stack pointer slots
+instead of toggling GRF_DDRC{0,1}_CON0 bit 8 (ddr{0,1}_ie_polarity,
+RK3399 TRM Part 1 pp. 393-396).
+
+Introduced in mainline commit a0aebe8398 ("ram: rk3399: Add pctl start
+support") when porting Rockchip BSP commit 8b36ec9feba3, and duplicated
+in 0cacc27569.
+
+--- a/drivers/ram/rockchip/sdram_rk3399.c
++++ b/drivers/ram/rockchip/sdram_rk3399.c
+@@ -809,7 +809,7 @@
+ 
+ 	/* PHY_DLL_RST_EN */
+ 	if (channel_mask & 1) {
+-		writel(0x01000000, &ddrc0_con_0);
++		writel(0x01000000, ddrc0_con_0);
+ 		clrsetbits_le32(&denali_phy_0[957], 0x3 << 24, 0x2 << 24);
+ 	}
+ 
+@@ -826,7 +826,7 @@
+ 			count++;
+ 		}
+ 
+-		writel(0x01000100, &ddrc0_con_0);
++		writel(0x01000100, ddrc0_con_0);
+ 		for (byte = 0; byte < 4; byte++)	{
+ 			tmp = 0x820;
+ 			writel((tmp << 16) | tmp,
+@@ -847,7 +847,7 @@
+ 	}
+ 
+ 	if (channel_mask & 2) {
+-		writel(0x01000000, &ddrc1_con_0);
++		writel(0x01000000, ddrc1_con_0);
+ 		clrsetbits_le32(&denali_phy_1[957], 0x3 << 24, 0x2 << 24);
+ 	}
+ 	if (channel_mask & 2) {
+@@ -863,7 +863,7 @@
+ 			count++;
+ 		}
+ 
+-		writel(0x01000100, &ddrc1_con_0);
++		writel(0x01000100, ddrc1_con_0);
+ 		for (byte = 0; byte < 4; byte++)	{
+ 			tmp = 0x820;
+ 			writel((tmp << 16) | tmp,

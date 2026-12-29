@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,7 +56,9 @@ class RepoContractTests(unittest.TestCase):
                 "target/linux/rockchip/armv8/config-6.12": "CONFIG_SPI_ROCKCHIP=y\n",
                 "package/boot/uboot-rockchip/Makefile": (
                     "define U-Boot/easepi-rk3528\n  DEFAULT:=y\nendef\n\n"
-                    "UBOOT_TARGETS := \\\n  nanopi-r4s-rk3399\n"
+                    "UBOOT_TARGETS := \\\n  nanopi-r4s-rk3399\n\n"
+                    "UBOOT_CUSTOMIZE_CONFIG := --disable TOOLS_MKEFICAPSULE\n\n"
+                    "UBOOT_MAKE_FLAGS += BL31=bl31.elf\n"
                 ),
                 "target/linux/rockchip/armv8/base-files/lib/board/init.sh": (
                     "#!/bin/sh\nboard_set_iface_smp_affinity() {\n"
@@ -112,10 +115,18 @@ class RepoContractTests(unittest.TestCase):
                 (workdir / "target/linux/rockchip/image/armv8.mk").read_text(encoding="utf-8").count("define Device/rumu3f_fine3399"),
                 1,
             )
-            self.assertEqual(
-                (workdir / "package/boot/uboot-rockchip/Makefile").read_text(encoding="utf-8").count("define U-Boot/fine3399-rk3399"),
-                1,
-            )
+            uboot_mk = (workdir / "package/boot/uboot-rockchip/Makefile").read_text(encoding="utf-8")
+            self.assertEqual(uboot_mk.count("define U-Boot/fine3399-rk3399"), 1)
+            self.assertEqual(uboot_mk.count("# fine3399: begin build-id and ddr-diag mapping"), 1)
+            self.assertIn("--disable FINE3399_DDR_DIAG", uboot_mk)
+            self.assertIn("--enable FINE3399_DDR_DIAG --set-str FINE3399_BUILD_ID", uboot_mk)
+            self.assertIn("FINE3399_PCTL_FIX :=", uboot_mk)
+            self.assertIn("-diag$(FINE3399_DDR_DIAG)-pctl$(FINE3399_PCTL_FIX)", uboot_mk)
+            self.assertTrue((workdir / "package/boot/uboot-rockchip/patches/998-rk3399-ddr-staged-diag.patch").is_file())
+            self.assertFalse((workdir / "package/boot/uboot-rockchip/patches/997-rk3399-fix-pctl-start-grf-writes.patch").exists())
+            kcfg = (workdir / "target/linux/rockchip/armv8/config-6.12").read_text(encoding="utf-8")
+            for ksym in ("CONFIG_IKCONFIG=y", "CONFIG_IKCONFIG_PROC=y", "CONFIG_MEMTEST=y"):
+                self.assertIn(ksym, kcfg)
 
             for shell_rel in (
                 "target/linux/rockchip/armv8/base-files/lib/board/init.sh",
@@ -149,7 +160,6 @@ class RepoContractTests(unittest.TestCase):
         node = shutil.which("node")
         if node:
             subprocess.run([node, "--check", str(luci_dir / "files/www/luci-static/resources/view/fine3399-lcd/config.js")], check=True)
-
 
 if __name__ == "__main__":
     unittest.main()

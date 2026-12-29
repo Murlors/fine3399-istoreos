@@ -112,6 +112,15 @@ for raw in add_path.read_text(encoding="utf-8").splitlines():
 cfg_path.write_text(text, encoding="utf-8")
 PY
 
+if [ -d "$REPO_DIR/board/uboot/patches" ]; then
+	echo "==> Installing Fine3399 U-Boot 2025.10 patches into package/boot/uboot-rockchip/patches/"
+	mkdir -p "$WORKDIR/package/boot/uboot-rockchip/patches"
+	for patch_file in "$REPO_DIR/board/uboot/patches/"*.patch; do
+		[ -f "$patch_file" ] || continue
+		cp "$patch_file" "$WORKDIR/package/boot/uboot-rockchip/patches/"
+	done
+fi
+
 echo "==> Generating U-Boot 2025.10 board patch"
 python3 "$REPO_DIR/tools/mkpatch.py" \
 	--base "$REPO_DIR/board/uboot" \
@@ -121,13 +130,18 @@ python3 "$REPO_DIR/tools/mkpatch.py" \
 	"rk3399-fine3399-u-boot.dtsi:arch/arm/dts/rk3399-fine3399-u-boot.dtsi"
 
 echo "==> Registering fine3399-rk3399 in package/boot/uboot-rockchip/Makefile"
-python3 - "$WORKDIR/package/boot/uboot-rockchip/Makefile" "$REPO_DIR/board/uboot.mk" <<'PY'
+REPO_REV=$(git -C "$REPO_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo "nogit")
+if [ "$REPO_REV" != "nogit" ] && [ -n "$(git -C "$REPO_DIR" status --porcelain 2>/dev/null || true)" ]; then
+	REPO_REV="${REPO_REV}-dirty"
+fi
+python3 - "$WORKDIR/package/boot/uboot-rockchip/Makefile" "$REPO_DIR/board/uboot.mk" "$REPO_REV" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 mk_path = Path(sys.argv[1])
 uboot_block = Path(sys.argv[2]).read_text(encoding="utf-8").strip("\n")
+repo_rev = sys.argv[3]
 text = mk_path.read_text(encoding="utf-8")
 
 marker = "UBOOT_TARGETS := \\\n"
@@ -150,6 +164,40 @@ else:
 
 if "  fine3399-rk3399 \\" not in text:
     text = text.replace(marker, marker + "  fine3399-rk3399 \\\n", 1)
+
+diag_begin = "# fine3399: begin build-id and ddr-diag mapping"
+diag_end = "# fine3399: end build-id and ddr-diag mapping"
+diag_block = (
+    f"{diag_begin}\n"
+    "FINE3399_DDR_DIAG ?= 0\n"
+    f"FINE3399_REPO_REV ?= {repo_rev}\n"
+    "FINE3399_PCTL_FIX := $(if $(wildcard $(CURDIR)/patches/997-rk3399-fix-pctl-start-grf-writes.patch),1,0)\n"
+    "FINE3399_BUILD_ID := f3399-$(FINE3399_REPO_REV)-diag$(FINE3399_DDR_DIAG)-pctl$(FINE3399_PCTL_FIX)\n"
+    "ifeq ($(FINE3399_DDR_DIAG),1)\n"
+    "UBOOT_CUSTOMIZE_CONFIG += --enable FINE3399_DDR_DIAG --set-str FINE3399_BUILD_ID $(FINE3399_BUILD_ID)\n"
+    "else ifeq ($(FINE3399_DDR_DIAG),0)\n"
+    "UBOOT_CUSTOMIZE_CONFIG += --disable FINE3399_DDR_DIAG\n"
+    "else\n"
+    "$(error Invalid FINE3399_DDR_DIAG=$(FINE3399_DDR_DIAG); expected 0 or 1)\n"
+    "endif\n"
+    "UBOOT_MAKE_FLAGS += LOCALVERSION=\"-OpenWrt-$(REVISION)-$(FINE3399_BUILD_ID)\"\n"
+    f"{diag_end}\n"
+)
+
+existing_diag = re.compile(
+    rf"{re.escape(diag_begin)}\n.*?{re.escape(diag_end)}\n?",
+    re.DOTALL,
+)
+if existing_diag.search(text):
+    text = existing_diag.sub(lambda _: diag_block, text, count=1)
+else:
+    anchor = "UBOOT_MAKE_FLAGS +="
+    if anchor in text:
+        text = text.replace(anchor, diag_block + "\n" + anchor, 1)
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += "\n" + diag_block
 
 mk_path.write_text(text, encoding="utf-8")
 PY

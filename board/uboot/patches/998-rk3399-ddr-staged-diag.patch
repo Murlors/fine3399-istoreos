@@ -1,0 +1,749 @@
+From: Fine3399 iStoreOS Maintainers
+Subject: [PATCH] ram: rk3399: add optional staged DDR initialization serial diagnostics
+
+Add opt-in Kconfig options CONFIG_FINE3399_DDR_DIAG (default n) and
+CONFIG_FINE3399_BUILD_ID (default "unknown") guarded strictly via
+IS_ENABLED(CONFIG_FINE3399_DDR_DIAG) (never CONFIG_IS_ENABLED(), which
+adds a TPL_ prefix in TPL builds).
+
+Emits purely observational, staged [DDR-DIAG] serial logs during RK3399
+LPDDR4 TPL SDRAM initialization without altering voltage, frequency,
+timings, register writes, or return codes:
+- earliest banner in rk3399_dmc_init() before first clk_set_rate();
+- pctl_start() entry/exit and hang markers (outside polling loops);
+- per-attempt MR detection and PHY MR5 status (keeping unreadable values
+  as UNKNOWN without reading uninitialized locals or extra MR reads);
+- 400/800 MHz target frequency, clk_set_rate() return, actual_mhz=UNKNOWN,
+  per-channel and deduplicated per-substage (ca/wl/rg/rl/wdql) enter/exit
+  markers with failure PI_174/PHY obs registers, and first failure point;
+- capacity topology, stride/os_reg2/os_reg3, and raw rk3399_dmc_init() return.
+
+--- a/drivers/ram/rockchip/Kconfig
++++ b/drivers/ram/rockchip/Kconfig
+@@ -48,4 +48,21 @@
+ 	  This enables LPDDR4 sdram code support for the platforms based
+ 	  on Rockchip SoCs.
+ 
++config FINE3399_DDR_DIAG
++	bool "Fine3399 staged DDR initialization serial diagnostics"
++	depends on ROCKCHIP_RK3399 && RAM_ROCKCHIP_LPDDR4
++	default n
++	help
++	  Emit staged, purely observational serial diagnostics during RK3399
++	  LPDDR4 TPL initialization without altering voltage, frequency,
++	  timings, register writes, or error-handling behavior.
++
++config FINE3399_BUILD_ID
++	string "Fine3399 board repository build identity"
++	depends on FINE3399_DDR_DIAG
++	default "unknown"
++	help
++	  Short repository commit and diagnostic configuration tag emitted in
++	  the earliest [DDR-DIAG] serial banner before the first DDR clock set.
++
+ endif # RAM_ROCKCHIP
+--- a/drivers/ram/rockchip/sdram_rk3399.c
++++ b/drivers/ram/rockchip/sdram_rk3399.c
+@@ -25,6 +25,11 @@
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <time.h>
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++#include <string.h>
++#include <timestamp.h>
++#include <version.h>
++#endif
+ 
+ #define PRESET_SGRF_HOLD(n)	((0x1 << (6 + 16)) | ((n) << 6))
+ #define PRESET_GPIO0_HOLD(n)	((0x1 << (7 + 16)) | ((n) << 7))
+@@ -63,6 +68,45 @@
+ 	struct msch_regs *msch;
+ };
+ 
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++enum fine3399_diag_st {
++	DIAG_ST_UNKNOWN = 0,
++	DIAG_ST_PASS,
++	DIAG_ST_FAIL,
++	DIAG_ST_SKIP,
++};
++
++struct fine3399_mr_obs {
++	int raw_ret;
++	u32 ctl203;
++	u8 ctl17;
++	u8 val;
++	bool valid;
++};
++
++struct fine3399_rate_obs {
++	int clk_ret;
++	u8 ch_st[2];
++	struct fine3399_mr_obs phy_mr5[2];
++};
++
++struct fine3399_ddr_diag_ctx {
++	int init_clk_ret;
++	u32 cur_train_mhz;
++	u8 mr_rank[2];
++	u8 sub_st[5]; /* 0:ca 1:wl 2:rg 3:rl 4:wdql */
++	const char *fail_sub;
++	struct fine3399_rate_obs rate[2];
++	bool has_first_fail;
++	const char *first_fail_stage;
++	s8 first_fail_ch;
++	const char *first_fail_sub;
++	int first_fail_ret;
++};
++
++static struct fine3399_mr_obs fine3399_last_mr_obs;
++#endif
++
+ struct dram_info {
+ 	u32 pwrup_srefresh_exit[2];
+ 	struct chan_info chan[2];
+@@ -76,8 +120,112 @@
+ 	const struct sdram_rk3399_ops *ops;
+ 	struct ram_info info;
+ 	struct rk3399_pmugrf_regs *pmugrf;
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	struct fine3399_ddr_diag_ctx diag;
++#endif
+ };
+ 
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++static const char *fine3399_diag_st_str(u8 st)
++{
++	static const char *const names[] = {
++		"UNKNOWN", "PASS", "FAIL", "SKIP",
++	};
++
++	return (st < ARRAY_SIZE(names)) ? names[st] : "UNKNOWN";
++}
++
++static void fine3399_diag_record_fail(struct dram_info *dram,
++				      const char *stage, int ch,
++				      const char *sub, int ret)
++{
++	struct fine3399_ddr_diag_ctx *d = &dram->diag;
++
++	if (d->has_first_fail)
++		return;
++	d->has_first_fail = true;
++	d->first_fail_stage = stage;
++	d->first_fail_ch = ch;
++	d->first_fail_sub = sub;
++	d->first_fail_ret = ret;
++}
++
++static void fine3399_diag_print_mr(const char *name,
++				   const struct fine3399_mr_obs *o)
++{
++	if (o->valid)
++		printf(" %s=0x%02x(r=%d,c203=0x%x)", name, o->val,
++		       o->raw_ret, o->ctl203);
++	else
++		printf(" %s=UNKNOWN(r=%d,c203=0x%x,c17=0x%x)", name,
++		       o->raw_ret, o->ctl203, o->ctl17);
++}
++
++static void fine3399_diag_print_summary(struct dram_info *dram, int sdram_ret)
++{
++	struct fine3399_ddr_diag_ctx *d = &dram->diag;
++
++	printf("[DDR-DIAG] summary tag=fine3399-s1 repo=%s target_final_mhz=800 actual_mhz=UNKNOWN ch0_rank=%u ch1_rank=%u r400=%s/%s r800=%s/%s",
++	       CONFIG_FINE3399_BUILD_ID, d->mr_rank[0], d->mr_rank[1],
++	       fine3399_diag_st_str(d->rate[0].ch_st[0]),
++	       fine3399_diag_st_str(d->rate[0].ch_st[1]),
++	       fine3399_diag_st_str(d->rate[1].ch_st[0]),
++	       fine3399_diag_st_str(d->rate[1].ch_st[1]));
++	if (d->has_first_fail)
++		printf(" first_fail=%s:ch%d:%s:%d", d->first_fail_stage,
++		       d->first_fail_ch, d->first_fail_sub, d->first_fail_ret);
++	else
++		printf(" first_fail=NONE");
++	printf(" sdram_ret=%d\n", sdram_ret);
++}
++
++typedef int (*fine3399_train_fn)(const struct chan_info *chan, u32 channel,
++				 const struct rk3399_sdram_params *params);
++
++static int fine3399_diag_run_sub(struct dram_info *dram,
++				 const struct chan_info *chan, u32 channel,
++				 const struct rk3399_sdram_params *params,
++				 const char *sub, u8 idx, fine3399_train_fn fn,
++				 u16 obs_base, u8 obs_cnt)
++{
++	u32 mhz = dram->diag.cur_train_mhz;
++	int ret;
++
++	dram->diag.sub_st[idx] = DIAG_ST_UNKNOWN;
++	printf("[DDR-DIAG] stage=train_%u sub=%s action=enter ch=%u\n",
++	       mhz, sub, channel);
++	ret = fn(chan, channel, params);
++	if (ret < 0) {
++		u32 i;
++
++		dram->diag.sub_st[idx] = DIAG_ST_FAIL;
++		dram->diag.fail_sub = sub;
++		printf("[DDR-DIAG] stage=train_%u sub=%s action=exit ch=%u status=FAIL ret=%d pi174=0x%08x",
++		       mhz, sub, channel, ret,
++		       readl(&chan->pi->denali_pi[174]));
++		if (obs_cnt) {
++			printf(" obs=");
++			for (i = 0; i < obs_cnt; i++)
++				printf("%s0x%x", i ? "," : "",
++				       readl(&chan->publ->denali_phy[obs_base + i * 128]));
++		}
++		printf("\n");
++		return ret;
++	}
++	dram->diag.sub_st[idx] = DIAG_ST_PASS;
++	printf("[DDR-DIAG] stage=train_%u sub=%s action=exit ch=%u status=PASS ret=0\n",
++	       mhz, sub, channel);
++	return ret;
++}
++
++#define FINE3399_RUN_TRAIN(sub, idx, fn, obs_base, obs_cnt) \
++	fine3399_diag_run_sub(dram, chan, channel, params, \
++			      (sub), (idx), (fn), (obs_base), (obs_cnt))
++#else
++#define FINE3399_RUN_TRAIN(sub, idx, fn, obs_base, obs_cnt) \
++	(fn)(chan, channel, params)
++#endif
++
+ struct sdram_rk3399_ops {
+ 	int (*data_training_first)(struct dram_info *dram, u32 channel, u8 rank,
+ 				   struct rk3399_sdram_params *sdram);
+@@ -819,6 +967,10 @@
+ 			if (count > 1000) {
+ 				printf("%s: Failed to init pctl channel 0\n",
+ 				       __func__);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++				printf("[DDR-DIAG] stage=pctl_start action=hang ch=0 ctl203=0x%x\n",
++				       readl(&denali_ctl_0[203]));
++#endif
+ 				while (1)
+ 					;
+ 			}
+@@ -856,6 +1008,10 @@
+ 			if (count > 1000) {
+ 				printf("%s: Failed to init pctl channel 1\n",
+ 				       __func__);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++				printf("[DDR-DIAG] stage=pctl_start action=hang ch=1 ctl203=0x%x\n",
++				       readl(&denali_ctl_1[203]));
++#endif
+ 				while (1)
+ 					;
+ 			}
+@@ -1387,6 +1543,10 @@
+ 	struct chan_info *chan = &dram->chan[channel];
+ 	u32 *denali_phy = chan->publ->denali_phy;
+ 	int ret;
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	memset(dram->diag.sub_st, DIAG_ST_SKIP, sizeof(dram->diag.sub_st));
++	dram->diag.fail_sub = "none";
++#endif
+ 
+ 	/* PHY_927 PHY_PAD_DQS_DRIVE  RPULL offset_22 */
+ 	setbits_le32(&denali_phy[927], (1 << 22));
+@@ -1408,7 +1568,7 @@
+ 
+ 	/* ca training(LPDDR4,LPDDR3 support) */
+ 	if ((training_flag & PI_CA_TRAINING) == PI_CA_TRAINING) {
+-		ret = data_training_ca(chan, channel, params);
++		ret = FINE3399_RUN_TRAIN("ca", 0, data_training_ca, 532, 3);
+ 		if (ret < 0) {
+ 			debug("%s: data training ca failed\n", __func__);
+ 			return ret;
+@@ -1417,7 +1577,7 @@
+ 
+ 	/* write leveling(LPDDR4,LPDDR3,DDR3 support) */
+ 	if ((training_flag & PI_WRITE_LEVELING) == PI_WRITE_LEVELING) {
+-		ret = data_training_wl(chan, channel, params);
++		ret = FINE3399_RUN_TRAIN("wl", 1, data_training_wl, 40, 4);
+ 		if (ret < 0) {
+ 			debug("%s: data training wl failed\n", __func__);
+ 			return ret;
+@@ -1426,7 +1586,7 @@
+ 
+ 	/* read gate training(LPDDR4,LPDDR3,DDR3 support) */
+ 	if ((training_flag & PI_READ_GATE_TRAINING) == PI_READ_GATE_TRAINING) {
+-		ret = data_training_rg(chan, channel, params);
++		ret = FINE3399_RUN_TRAIN("rg", 2, data_training_rg, 43, 4);
+ 		if (ret < 0) {
+ 			debug("%s: data training rg failed\n", __func__);
+ 			return ret;
+@@ -1435,7 +1595,7 @@
+ 
+ 	/* read leveling(LPDDR4,LPDDR3,DDR3 support) */
+ 	if ((training_flag & PI_READ_LEVELING) == PI_READ_LEVELING) {
+-		ret = data_training_rl(chan, channel, params);
++		ret = FINE3399_RUN_TRAIN("rl", 3, data_training_rl, 46, 4);
+ 		if (ret < 0) {
+ 			debug("%s: data training rl failed\n", __func__);
+ 			return ret;
+@@ -1444,7 +1604,7 @@
+ 
+ 	/* wdq leveling(LPDDR4 support) */
+ 	if ((training_flag & PI_WDQ_LEVELING) == PI_WDQ_LEVELING) {
+-		ret = data_training_wdql(chan, channel, params);
++		ret = FINE3399_RUN_TRAIN("wdql", 4, data_training_wdql, 0, 0);
+ 		if (ret < 0) {
+ 			debug("%s: data training wdql failed\n", __func__);
+ 			return ret;
+@@ -1778,7 +1938,13 @@
+ 		   u32 mr_num, u32 *buf)
+ {
+ 	s32 timeout = 100;
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	u32 diag_ctl203;
++	u8 diag_ctl17;
+ 
++	fine3399_last_mr_obs = (struct fine3399_mr_obs){ .raw_ret = -ETIMEDOUT };
++#endif
++
+ 	writel(((1 << 16) | (((rank == 2) ? 1 : 0) << 8) | mr_num) << 8,
+ 	       &ddr_pctl_regs->denali_ctl[118]);
+ 
+@@ -1787,6 +1953,12 @@
+ 		udelay(1);
+ 
+ 		if (timeout <= 0) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++			fine3399_last_mr_obs.ctl203 =
++				readl(&ddr_pctl_regs->denali_ctl[203]);
++			fine3399_last_mr_obs.ctl17 =
++				readl(&ddr_pctl_regs->denali_ctl[17]) & 0x3;
++#endif
+ 			printf("%s: pctl timeout!\n", __func__);
+ 			return -ETIMEDOUT;
+ 		}
+@@ -1794,6 +1966,25 @@
+ 		timeout--;
+ 	}
+ 
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	diag_ctl203 = readl(&ddr_pctl_regs->denali_ctl[203]);
++	if (!(diag_ctl203 & (1 << 12))) {
++		*buf = readl(&ddr_pctl_regs->denali_ctl[119]) & 0xFF;
++		fine3399_last_mr_obs = (struct fine3399_mr_obs){
++			.raw_ret = 0, .ctl203 = diag_ctl203,
++			.val = *buf, .valid = true,
++		};
++	} else {
++		diag_ctl17 = readl(&ddr_pctl_regs->denali_ctl[17]) & 0x3;
++		printf("%s: read mr failed with 0x%x status\n", __func__,
++		       diag_ctl17);
++		*buf = 0;
++		fine3399_last_mr_obs = (struct fine3399_mr_obs){
++			.raw_ret = 0, .ctl203 = diag_ctl203,
++			.ctl17 = diag_ctl17, .valid = false,
++		};
++	}
++#else
+ 	if (!(readl(&ddr_pctl_regs->denali_ctl[203]) & (1 << 12))) {
+ 		*buf = readl(&ddr_pctl_regs->denali_ctl[119]) & 0xFF;
+ 	} else {
+@@ -1801,6 +1992,7 @@
+ 		       readl(&ddr_pctl_regs->denali_ctl[17]) & 0x3);
+ 		*buf = 0;
+ 	}
++#endif
+ 
+ 	setbits_le32(&ddr_pctl_regs->denali_ctl[205], (1 << 21) | (1 << 12));
+ 
+@@ -1820,10 +2012,17 @@
+ 	void __iomem *addr = NULL;
+ 	int ret = 0;
+ 	u32 val;
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	struct fine3399_mr_obs obs5 = { 0 }, obs12 = { 0 }, obs14 = { 0 };
++	bool diag_skipped = false;
++#endif
+ 
+ 	stride = get_ddr_stride(dram->pmusgrf);
+ 
+ 	if (params->ch[channel].cap_info.col == 0) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		diag_skipped = true;
++#endif
+ 		ret = -EPERM;
+ 		goto end;
+ 	}
+@@ -1877,8 +2076,17 @@
+ 	writel(val + 1, addr);
+ 
+ 	read_mr(ddr_pctl_regs, rank, 5, &mr5);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	obs5 = fine3399_last_mr_obs;
++#endif
+ 	read_mr(ddr_pctl_regs, rank, 12, &mr12);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	obs12 = fine3399_last_mr_obs;
++#endif
+ 	read_mr(ddr_pctl_regs, rank, 14, &mr14);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	obs14 = fine3399_last_mr_obs;
++#endif
+ 
+ 	if (mr5 == 0 || mr12 != 0x4d || mr14 != 0x4d) {
+ 		ret = -EINVAL;
+@@ -1896,6 +2104,20 @@
+ 
+ 	set_ddr_stride(dram->pmusgrf, stride);
+ 
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	if (diag_skipped) {
++		printf("[DDR-DIAG] stage=mr_try ch=%u try_rank=%u status=SKIP ret=%d\n",
++		       channel, rank, ret);
++	} else {
++		printf("[DDR-DIAG] stage=mr_try ch=%u try_rank=%u status=%s ret=%d",
++		       channel, rank, ret ? "FAIL" : "PASS", ret);
++		fine3399_diag_print_mr("mr5", &obs5);
++		fine3399_diag_print_mr("mr12", &obs12);
++		fine3399_diag_print_mr("mr14", &obs14);
++		printf("\n");
++	}
++#endif
++
+ 	return ret;
+ }
+ 
+@@ -2435,6 +2657,11 @@
+ 		set_ds_odt(&dram->chan[channel], params_cfg, true, mr5);
+ 
+ 		ctl_fn = lpddr4_get_ctl_fn(params_cfg, phy_fn);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		if (ctl_fn < 2 && channel < 2)
++			dram->diag.rate[ctl_fn].phy_mr5[channel] =
++				fine3399_last_mr_obs;
++#endif
+ 		set_lpddr4_dq_odt(&dram->chan[channel], params_cfg,
+ 				  ctl_fn, true, true, mr5);
+ 		set_lpddr4_ca_odt(&dram->chan[channel], params_cfg,
+@@ -2510,7 +2737,19 @@
+ 		;
+ 
+ 	ret_clk = clk_set_rate(&dram->ddr_clk, hz);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	if (fn < 2)
++		dram->diag.rate[fn].clk_ret = ret_clk;
++#endif
+ 	if (ret_clk < 0) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		if (fn < 2) {
++			dram->diag.rate[fn].ch_st[0] = DIAG_ST_SKIP;
++			dram->diag.rate[fn].ch_st[1] = DIAG_ST_SKIP;
++		}
++		fine3399_diag_record_fail(dram, fn ? "rate800" : "rate400",
++					  -1, "clk_set", ret_clk);
++#endif
+ 		printf("%s clk set failed %d\n", __func__, ret_clk);
+ 		return ret_clk;
+ 	}
+@@ -2530,10 +2769,50 @@
+ 	/* lpddr4 ctl2 can not do training, all training will fail */
+ 	if (!(params->base.dramtype == LPDDR4 && fn == 2)) {
+ 		for (channel = 0; channel < 2; channel++) {
+-			if (!(params->ch[channel].cap_info.col))
++			if (!(params->ch[channel].cap_info.col)) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++				if (fn < 2)
++					dram->diag.rate[fn].ch_st[channel] =
++						DIAG_ST_SKIP;
++				printf("[DDR-DIAG] stage=train_%u action=skip ch=%u reason=col0\n",
++				       (u32)(hz / MHz), channel);
++#endif
+ 				continue;
++			}
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++			dram->diag.cur_train_mhz = (u32)(hz / MHz);
++			printf("[DDR-DIAG] stage=train_%u action=enter ch=%u rank=%u",
++			       (u32)(hz / MHz), channel,
++			       params->ch[channel].cap_info.rank);
++			if (fn < 2)
++				fine3399_diag_print_mr("phy_mr5",
++					&dram->diag.rate[fn].phy_mr5[channel]);
++			printf("\n");
++#endif
+ 			ret = data_training(dram, channel, params,
+ 					    PI_FULL_TRAINING);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++			{
++				u8 st = ret ? DIAG_ST_FAIL : DIAG_ST_PASS;
++
++				if (fn < 2)
++					dram->diag.rate[fn].ch_st[channel] = st;
++				printf("[DDR-DIAG] stage=train_%u action=exit ch=%u status=%s ret=%d wl=%s rg=%s rl=%s wdql=%s",
++				       (u32)(hz / MHz), channel,
++				       fine3399_diag_st_str(st), ret,
++				       fine3399_diag_st_str(dram->diag.sub_st[1]),
++				       fine3399_diag_st_str(dram->diag.sub_st[2]),
++				       fine3399_diag_st_str(dram->diag.sub_st[3]),
++				       fine3399_diag_st_str(dram->diag.sub_st[4]));
++				if (ret) {
++					printf(" fail_sub=%s", dram->diag.fail_sub);
++					fine3399_diag_record_fail(dram,
++						fn ? "rate800" : "rate400",
++						channel, dram->diag.fail_sub, ret);
++				}
++				printf("\n");
++			}
++#endif
+ 			if (ret)
+ 				printf("%s: channel %d training failed!\n",
+ 				       __func__, channel);
+@@ -2551,12 +2830,38 @@
+ 			    u32 ctl_fn)
+ {
+ 	u32 phy_fn;
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	u32 target_mhz = (u32)(dfs_cfgs_lpddr4[ctl_fn].base.ddr_freq / MHz);
++	int diag_ctl_ret;
++#endif
+ 
+ 	phy_fn = lpddr4_get_phy_fn(params, ctl_fn);
+ 
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	if (ctl_fn < 2)
++		memset(&dram->diag.rate[ctl_fn], 0, sizeof(dram->diag.rate[ctl_fn]));
++	printf("[DDR-DIAG] stage=rate%u action=enter ctl_fn=%u phy_fn=%u target_mhz=%u actual_mhz=UNKNOWN\n",
++	       target_mhz, ctl_fn, phy_fn, target_mhz);
++#endif
++
+ 	lpddr4_set_phy(dram, params, phy_fn, &dfs_cfgs_lpddr4[ctl_fn]);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	diag_ctl_ret = lpddr4_set_ctl(dram, params, ctl_fn,
++				      dfs_cfgs_lpddr4[ctl_fn].base.ddr_freq);
++	printf("[DDR-DIAG] stage=rate%u action=exit ctl_fn=%u target_mhz=%u clk_ret=%d ctl_ret=%d rate_ret=0 actual_mhz=UNKNOWN ch0=%s ch1=%s\n",
++	       target_mhz, ctl_fn, target_mhz,
++	       (ctl_fn < 2) ? dram->diag.rate[ctl_fn].clk_ret : 0,
++	       diag_ctl_ret,
++	       fine3399_diag_st_str((ctl_fn < 2) ?
++				    dram->diag.rate[ctl_fn].ch_st[0] :
++				    DIAG_ST_UNKNOWN),
++	       fine3399_diag_st_str((ctl_fn < 2) ?
++				    dram->diag.rate[ctl_fn].ch_st[1] :
++				    DIAG_ST_UNKNOWN));
++#else
+ 	lpddr4_set_ctl(dram, params, ctl_fn,
+ 		       dfs_cfgs_lpddr4[ctl_fn].base.ddr_freq);
++#endif
+ 
+ 	if (IS_ENABLED(CONFIG_RAM_ROCKCHIP_DEBUG))
+ 		printf("%s: change freq to %dMHz %d, %d\n", __func__,
+@@ -2916,15 +3221,27 @@
+ 	u32 tmp, ret;
+ 
+ 	debug("Starting SDRAM initialization...\n");
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	printf("[DDR-DIAG] stage=init init_target_mhz=%u init_clk_ret=%d actual_mhz=UNKNOWN\n",
++	       ddr_freq, dram->diag.init_clk_ret);
++#endif
+ 
+ 	if ((dramtype == DDR3 && ddr_freq > 933) ||
+ 	    (dramtype == LPDDR3 && ddr_freq > 933) ||
+ 	    (dramtype == LPDDR4 && ddr_freq > 800)) {
+ 		debug("SDRAM frequency is to high!");
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		fine3399_diag_record_fail(dram, "init", -1, "freq_cap", -E2BIG);
++		fine3399_diag_print_summary(dram, -E2BIG);
++#endif
+ 		return -E2BIG;
+ 	}
+ 
+ 	/* detect rank */
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	printf("[DDR-DIAG] stage=mr action=enter target_mhz=%u actual_mhz=UNKNOWN\n",
++	       ddr_freq);
++#endif
+ 	for (ch = 0; ch < 2; ch++) {
+ 		params->ch[ch].cap_info.rank = 2;
+ 		for (rank = 2; rank != 0; rank--) {
+@@ -2940,7 +3257,15 @@
+ 			}
+ 
+ 			/* start to trigger initialization */
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++			printf("[DDR-DIAG] stage=pctl_start action=enter ctx=mr ch=%d try_rank=%d mask=0x3\n",
++			       ch, rank);
++#endif
+ 			pctl_start(dram, params, 3);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++			printf("[DDR-DIAG] stage=pctl_start action=exit ctx=mr ch=%d try_rank=%d status=PASS\n",
++			       ch, rank);
++#endif
+ 
+ 			/* LPDDR2/LPDDR3 need to wait DAI complete, max 10us */
+ 			if (dramtype == LPDDR3)
+@@ -2961,7 +3286,18 @@
+ 		}
+ 		/* Computed rank with associated channel number */
+ 		params->ch[ch].cap_info.rank = rank;
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		dram->diag.mr_rank[ch] = rank;
++		printf("[DDR-DIAG] stage=mr_select ch=%d final_rank=%d status=%s\n",
++		       ch, rank, rank ? "PASS" : "FAIL");
++		if (!rank)
++			fine3399_diag_record_fail(dram, "mr", ch, "rank0", -EINVAL);
++#endif
+ 	}
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	printf("[DDR-DIAG] stage=mr action=exit ch0_rank=%u ch1_rank=%u\n",
++	       dram->diag.mr_rank[0], dram->diag.mr_rank[1]);
++#endif
+ 
+ #if defined(CONFIG_RAM_ROCKCHIP_LPDDR4)
+ 	/* LPDDR4 needs to be trained at 400MHz */
+@@ -2970,12 +3306,19 @@
+ #endif
+ 
+ 	params->base.num_channels = 0;
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	printf("[DDR-DIAG] stage=cap action=enter\n");
++#endif
+ 	for (channel = 0; channel < 2; channel++) {
+ 		const struct chan_info *chan = &dram->chan[channel];
+ 		struct sdram_cap_info *cap_info =
+ 			&params->ch[channel].cap_info;
+ 
+ 		if (cap_info->rank == 0) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++			printf("[DDR-DIAG] stage=cap_ch ch=%d status=SKIP reason=rank0\n",
++			       channel);
++#endif
+ 			clear_channel_params(params, 1);
+ 			continue;
+ 		}
+@@ -2991,6 +3334,12 @@
+ 			set_ddr_stride(dram->pmusgrf, 0x18);
+ 
+ 		if (dram_detect_cap(dram, params, channel)) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++			printf("[DDR-DIAG] stage=cap_ch ch=%d status=FAIL reason=detect_cap\n",
++			       channel);
++			fine3399_diag_record_fail(dram, "cap", channel,
++						  "detect_cap", -1);
++#endif
+ 			printf("Cap error!\n");
+ 			continue;
+ 		}
+@@ -3000,10 +3349,23 @@
+ 		cap_info->ddrconfig =
+ 			calculate_ddrconfig(params, channel);
+ 		if (-1 == cap_info->ddrconfig) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++			printf("[DDR-DIAG] stage=cap_ch ch=%d status=FAIL reason=ddrconfig\n",
++			       channel);
++			fine3399_diag_record_fail(dram, "cap", channel,
++						  "ddrconfig", -1);
++#endif
+ 			printf("no ddrconfig find, Cap not support!\n");
+ 			continue;
+ 		}
+ 
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		printf("[DDR-DIAG] stage=cap_ch ch=%d status=PASS rank=%u col=%u bk=%u bw=%u dbw=%u cs0_row=%u cs1_row=%u row_3_4=%u ddrconfig=%u\n",
++		       channel, cap_info->rank, cap_info->col, cap_info->bk,
++		       cap_info->bw, cap_info->dbw, cap_info->cs0_row,
++		       cap_info->cs1_row, cap_info->row_3_4,
++		       cap_info->ddrconfig);
++#endif
+ 		params->base.num_channels++;
+ 		set_ddrconfig(chan, params, channel, cap_info->ddrconfig);
+ 		set_cap_relate_config(chan, params, channel);
+@@ -3013,17 +3375,35 @@
+ 		printf("%s: ", __func__);
+ 		sdram_print_dram_type(params->base.dramtype);
+ 		printf(" - %dMHz failed!\n", params->base.ddr_freq);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		fine3399_diag_record_fail(dram, "cap", -1, "num_ch0", -EINVAL);
++		fine3399_diag_print_summary(dram, -EINVAL);
++#endif
+ 		return -EINVAL;
+ 	}
+ 
+ 	params->base.stride = calculate_stride(params);
+ 	dram_all_config(dram, params);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	printf("[DDR-DIAG] stage=cap action=exit num_ch=%u stride=0x%x os_reg2=0x%08x os_reg3=0x%08x\n",
++	       params->base.num_channels, params->base.stride,
++	       readl(&dram->pmugrf->os_reg2), readl(&dram->pmugrf->os_reg3));
++#endif
+ 
+ 	ret = dram->ops->set_rate_index(dram, params, 1);
+-	if (ret)
++	if (ret) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		fine3399_diag_record_fail(dram, "rate800", -1,
++					  "set_rate_index", (int)ret);
++		fine3399_diag_print_summary(dram, (int)ret);
++#endif
+ 		return ret;
++	}
+ 
+ 	debug("Finish SDRAM initialization...\n");
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	fine3399_diag_print_summary(dram, 0);
++#endif
+ 	return 0;
+ }
+ 
+@@ -3122,18 +3502,35 @@
+ 	debug("cru %p, cic %p, grf %p, sgrf %p, pmucru %p, pmu %p\n", priv->cru,
+ 	      priv->cic, priv->pmugrf, priv->pmusgrf, priv->pmucru, priv->pmu);
+ 
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	printf("[DDR-DIAG] banner tag=fine3399-s1 repo=%s cfg=diag1 uboot=%s date=\"%s\" time=\"%s\" rst=0x%08x\n",
++	       CONFIG_FINE3399_BUILD_ID, PLAIN_VERSION, U_BOOT_DATE,
++	       U_BOOT_TIME, readl(&priv->cru->glb_rst_st));
++#endif
++
+ #if CONFIG_IS_ENABLED(OF_PLATDATA)
+ 	ret = clk_get_by_phandle(dev, dtplat->clocks, &priv->ddr_clk);
+ #else
+ 	ret = clk_get_by_index(dev, 0, &priv->ddr_clk);
+ #endif
+ 	if (ret) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		printf("[DDR-DIAG] stage=dmc_init action=fail step=clk_get ret=%d\n",
++		       ret);
++#endif
+ 		printf("%s clk get failed %d\n", __func__, ret);
+ 		return ret;
+ 	}
+ 
+ 	ret = clk_set_rate(&priv->ddr_clk, params->base.ddr_freq * MHz);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	priv->diag.init_clk_ret = ret;
++#endif
+ 	if (ret < 0) {
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++		printf("[DDR-DIAG] stage=dmc_init action=fail step=clk_set target_mhz=%u ret=%d actual_mhz=UNKNOWN\n",
++		       params->base.ddr_freq, ret);
++#endif
+ 		printf("%s clk set failed %d\n", __func__, ret);
+ 		return ret;
+ 	}
+@@ -3153,8 +3550,19 @@
+ 
+ 	priv->pmugrf = syscon_get_first_range(ROCKCHIP_SYSCON_PMUGRF);
+ 	debug("%s: pmugrf = %p\n", __func__, priv->pmugrf);
++#if IS_ENABLED(CONFIG_FINE3399_DDR_DIAG)
++	if (phase_sdram_init()) {
++		int dmc_ret = rk3399_dmc_init(dev);
++
++		printf("[DDR-DIAG] stage=dmc_probe dmc_init_ret=%d probe_ret=0\n",
++		       dmc_ret);
++		if (dmc_ret)
++			return 0;
++	}
++#else
+ 	if (phase_sdram_init() && rk3399_dmc_init(dev))
+ 		return 0;
++#endif
+ 
+ 	/*
+ 	 * There is no point in checking the SDRAM size in TPL as it is not
