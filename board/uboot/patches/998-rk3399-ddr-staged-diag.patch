@@ -1015,7 +1015,7 @@ via IS_ENABLED()):
  struct dram_info {
  	u32 pwrup_srefresh_exit[2];
  	struct chan_info chan[2];
-@@ -76,8 +97,469 @@
+@@ -76,8 +97,463 @@
  	const struct sdram_rk3399_ops *ops;
  	struct ram_info info;
  	struct rk3399_pmugrf_regs *pmugrf;
@@ -1105,14 +1105,12 @@ via IS_ENABLED()):
 +				    const struct fine3399_clk_obs *c)
 +{
 +	if (c->reason == FINE3399_CLK_OK)
-+		printf("[DDR-DIAG] clk=%s target_mhz=%u derived_khz=%u clk_ret_raw=%d clk_err=%d sel=%s div=%u raw=0x%x/0x%x
-+",
++		printf("[DDR-DIAG] clk=%s target_mhz=%u derived_khz=%u clk_ret_raw=%d clk_err=%d sel=%s div=%u raw=0x%x/0x%x\n",
 +		       tag, c->target_mhz, c->derived_khz, c->clk_ret_raw,
 +		       c->clk_err, fine3399_pll_sel_str(c->pll_sel),
 +		       c->ddrc_div, c->clksel6, c->pll_con[3]);
 +	else
-+		printf("[DDR-DIAG] clk=%s target_mhz=%u derived_khz=UNKNOWN(%s) clk_ret_raw=%d clk_err=%d sel=%s div=%u raw=0x%x/0x%x/0x%x
-+",
++		printf("[DDR-DIAG] clk=%s target_mhz=%u derived_khz=UNKNOWN(%s) clk_ret_raw=%d clk_err=%d sel=%s div=%u raw=0x%x/0x%x/0x%x\n",
 +		       tag, c->target_mhz, fine3399_clk_reason_str(c->reason),
 +		       c->clk_ret_raw, c->clk_err,
 +		       fine3399_pll_sel_str(c->pll_sel), c->ddrc_div,
@@ -1397,8 +1395,7 @@ via IS_ENABLED()):
 +		       h->first_fail_ret);
 +	else
 +		printf(" first_fail=NONE");
-+	printf(" sdram_ret=%d
-+", sdram_ret);
++	printf(" sdram_ret=%d\n", sdram_ret);
 +}
 +
 +static void fine3399_diag_commit_handoff(struct dram_info *dram, int dmc_ret)
@@ -1442,8 +1439,7 @@ via IS_ENABLED()):
 +
 +	if (ridx < 2 && channel < 2)
 +		dram->diag.h.rate[ridx].sub_st[channel][idx] = DIAG_ST_UNKNOWN;
-+	printf("[DDR-DIAG] stage=train_%u sub=%s action=enter ch=%u
-+",
++	printf("[DDR-DIAG] stage=train_%u sub=%s action=enter ch=%u\n",
 +	       mhz, sub, channel);
 +	ret = fn(chan, channel, params);
 +	if (ret < 0) {
@@ -1462,14 +1458,12 @@ via IS_ENABLED()):
 +				printf("%s0x%x", i ? "," : "",
 +				       readl(&chan->publ->denali_phy[obs_base + i * 128]));
 +		}
-+		printf("
-+");
++		printf("\n");
 +		return ret;
 +	}
 +	if (ridx < 2 && channel < 2)
 +		dram->diag.h.rate[ridx].sub_st[channel][idx] = DIAG_ST_PASS;
-+	printf("[DDR-DIAG] stage=train_%u sub=%s action=exit ch=%u status=PASS ret=0
-+",
++	printf("[DDR-DIAG] stage=train_%u sub=%s action=exit ch=%u status=PASS ret=0\n",
 +	       mhz, sub, channel);
 +	return ret;
 +}
@@ -1485,7 +1479,7 @@ via IS_ENABLED()):
  struct sdram_rk3399_ops {
  	int (*data_training_first)(struct dram_info *dram, u32 channel, u8 rank,
  				   struct rk3399_sdram_params *sdram);
-@@ -819,6 +1301,10 @@
+@@ -819,6 +1295,10 @@
  			if (count > 1000) {
  				printf("%s: Failed to init pctl channel 0\n",
  				       __func__);
@@ -1496,7 +1490,7 @@ via IS_ENABLED()):
  				while (1)
  					;
  			}
-@@ -856,6 +1342,10 @@
+@@ -856,6 +1336,10 @@
  			if (count > 1000) {
  				printf("%s: Failed to init pctl channel 1\n",
  				       __func__);
@@ -1507,7 +1501,7 @@ via IS_ENABLED()):
  				while (1)
  					;
  			}
-@@ -1387,7 +1877,18 @@
+@@ -1387,7 +1871,18 @@
  	struct chan_info *chan = &dram->chan[channel];
  	u32 *denali_phy = chan->publ->denali_phy;
  	int ret;
@@ -1526,7 +1520,7 @@ via IS_ENABLED()):
  	/* PHY_927 PHY_PAD_DQS_DRIVE  RPULL offset_22 */
  	setbits_le32(&denali_phy[927], (1 << 22));
  
-@@ -1408,7 +1909,7 @@
+@@ -1408,7 +1903,7 @@
  
  	/* ca training(LPDDR4,LPDDR3 support) */
  	if ((training_flag & PI_CA_TRAINING) == PI_CA_TRAINING) {
@@ -1535,7 +1529,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training ca failed\n", __func__);
  			return ret;
-@@ -1417,7 +1918,7 @@
+@@ -1417,7 +1912,7 @@
  
  	/* write leveling(LPDDR4,LPDDR3,DDR3 support) */
  	if ((training_flag & PI_WRITE_LEVELING) == PI_WRITE_LEVELING) {
@@ -1544,7 +1538,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training wl failed\n", __func__);
  			return ret;
-@@ -1426,7 +1927,7 @@
+@@ -1426,7 +1921,7 @@
  
  	/* read gate training(LPDDR4,LPDDR3,DDR3 support) */
  	if ((training_flag & PI_READ_GATE_TRAINING) == PI_READ_GATE_TRAINING) {
@@ -1553,7 +1547,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training rg failed\n", __func__);
  			return ret;
-@@ -1435,7 +1936,7 @@
+@@ -1435,7 +1930,7 @@
  
  	/* read leveling(LPDDR4,LPDDR3,DDR3 support) */
  	if ((training_flag & PI_READ_LEVELING) == PI_READ_LEVELING) {
@@ -1562,7 +1556,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training rl failed\n", __func__);
  			return ret;
-@@ -1444,7 +1945,7 @@
+@@ -1444,7 +1939,7 @@
  
  	/* wdq leveling(LPDDR4 support) */
  	if ((training_flag & PI_WDQ_LEVELING) == PI_WDQ_LEVELING) {
@@ -1571,7 +1565,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training wdql failed\n", __func__);
  			return ret;
-@@ -1774,11 +2275,25 @@
+@@ -1774,11 +2269,25 @@
   * rank = 1: cs0
   * rank = 2: cs1
   */
@@ -1597,7 +1591,7 @@ via IS_ENABLED()):
  	writel(((1 << 16) | (((rank == 2) ? 1 : 0) << 8) | mr_num) << 8,
  	       &ddr_pctl_regs->denali_ctl[118]);
  
-@@ -1787,6 +2302,14 @@
+@@ -1787,6 +2296,14 @@
  		udelay(1);
  
  		if (timeout <= 0) {
@@ -1612,7 +1606,7 @@ via IS_ENABLED()):
  			printf("%s: pctl timeout!\n", __func__);
  			return -ETIMEDOUT;
  		}
-@@ -1794,6 +2317,29 @@
+@@ -1794,6 +2311,29 @@
  		timeout--;
  	}
  
@@ -1642,7 +1636,7 @@ via IS_ENABLED()):
  	if (!(readl(&ddr_pctl_regs->denali_ctl[203]) & (1 << 12))) {
  		*buf = readl(&ddr_pctl_regs->denali_ctl[119]) & 0xFF;
  	} else {
-@@ -1801,6 +2347,7 @@
+@@ -1801,6 +2341,7 @@
  		       readl(&ddr_pctl_regs->denali_ctl[17]) & 0x3);
  		*buf = 0;
  	}
@@ -1650,7 +1644,7 @@ via IS_ENABLED()):
  
  	setbits_le32(&ddr_pctl_regs->denali_ctl[205], (1 << 21) | (1 << 12));
  
-@@ -1820,10 +2367,17 @@
+@@ -1820,10 +2361,17 @@
  	void __iomem *addr = NULL;
  	int ret = 0;
  	u32 val;
@@ -1668,7 +1662,7 @@ via IS_ENABLED()):
  		ret = -EPERM;
  		goto end;
  	}
-@@ -1876,9 +2430,15 @@
+@@ -1876,9 +2424,15 @@
  	val = readl(addr);
  	writel(val + 1, addr);
  
@@ -1684,7 +1678,7 @@ via IS_ENABLED()):
  
  	if (mr5 == 0 || mr12 != 0x4d || mr14 != 0x4d) {
  		ret = -EINVAL;
-@@ -1896,6 +2456,25 @@
+@@ -1896,6 +2450,25 @@
  
  	set_ddr_stride(dram->pmusgrf, stride);
  
@@ -1710,7 +1704,7 @@ via IS_ENABLED()):
  	return ret;
  }
  
-@@ -2431,10 +3010,21 @@
+@@ -2431,10 +3004,21 @@
  	clrsetbits_le32(&denali_phy[939], 0x3 << 17, speed << 17);
  
  	if (params_cfg->base.dramtype == LPDDR4) {
@@ -1732,7 +1726,7 @@ via IS_ENABLED()):
  		set_lpddr4_dq_odt(&dram->chan[channel], params_cfg,
  				  ctl_fn, true, true, mr5);
  		set_lpddr4_ca_odt(&dram->chan[channel], params_cfg,
-@@ -2510,7 +3100,24 @@
+@@ -2510,7 +3094,24 @@
  		;
  
  	ret_clk = clk_set_rate(&dram->ddr_clk, hz);
@@ -1757,7 +1751,7 @@ via IS_ENABLED()):
  		printf("%s clk set failed %d\n", __func__, ret_clk);
  		return ret_clk;
  	}
-@@ -2530,10 +3137,57 @@
+@@ -2530,10 +3131,57 @@
  	/* lpddr4 ctl2 can not do training, all training will fail */
  	if (!(params->base.dramtype == LPDDR4 && fn == 2)) {
  		for (channel = 0; channel < 2; channel++) {
@@ -1816,7 +1810,7 @@ via IS_ENABLED()):
  			if (ret)
  				printf("%s: channel %d training failed!\n",
  				       __func__, channel);
-@@ -2551,12 +3205,44 @@
+@@ -2551,12 +3199,44 @@
  			    u32 ctl_fn)
  {
  	u32 phy_fn;
@@ -1861,7 +1855,7 @@ via IS_ENABLED()):
  
  	if (IS_ENABLED(CONFIG_RAM_ROCKCHIP_DEBUG))
  		printf("%s: change freq to %dMHz %d, %d\n", __func__,
-@@ -2916,15 +3602,28 @@
+@@ -2916,15 +3596,28 @@
  	u32 tmp, ret;
  
  	debug("Starting SDRAM initialization...\n");
@@ -1890,7 +1884,7 @@ via IS_ENABLED()):
  	for (ch = 0; ch < 2; ch++) {
  		params->ch[ch].cap_info.rank = 2;
  		for (rank = 2; rank != 0; rank--) {
-@@ -2940,7 +3639,15 @@
+@@ -2940,7 +3633,15 @@
  			}
  
  			/* start to trigger initialization */
@@ -1906,7 +1900,7 @@ via IS_ENABLED()):
  
  			/* LPDDR2/LPDDR3 need to wait DAI complete, max 10us */
  			if (dramtype == LPDDR3)
-@@ -2961,7 +3668,19 @@
+@@ -2961,7 +3662,19 @@
  		}
  		/* Computed rank with associated channel number */
  		params->ch[ch].cap_info.rank = rank;
@@ -1926,7 +1920,7 @@ via IS_ENABLED()):
  
  #if defined(CONFIG_RAM_ROCKCHIP_LPDDR4)
  	/* LPDDR4 needs to be trained at 400MHz */
-@@ -2970,12 +3689,20 @@
+@@ -2970,12 +3683,20 @@
  #endif
  
  	params->base.num_channels = 0;
@@ -1947,7 +1941,7 @@ via IS_ENABLED()):
  			clear_channel_params(params, 1);
  			continue;
  		}
-@@ -2991,6 +3718,13 @@
+@@ -2991,6 +3712,13 @@
  			set_ddr_stride(dram->pmusgrf, 0x18);
  
  		if (dram_detect_cap(dram, params, channel)) {
@@ -1961,7 +1955,7 @@ via IS_ENABLED()):
  			printf("Cap error!\n");
  			continue;
  		}
-@@ -3000,10 +3734,34 @@
+@@ -3000,10 +3728,34 @@
  		cap_info->ddrconfig =
  			calculate_ddrconfig(params, channel);
  		if (-1 == cap_info->ddrconfig) {
@@ -1996,7 +1990,7 @@ via IS_ENABLED()):
  		params->base.num_channels++;
  		set_ddrconfig(chan, params, channel, cap_info->ddrconfig);
  		set_cap_relate_config(chan, params, channel);
-@@ -3013,17 +3771,40 @@
+@@ -3013,17 +3765,40 @@
  		printf("%s: ", __func__);
  		sdram_print_dram_type(params->base.dramtype);
  		printf(" - %dMHz failed!\n", params->base.ddr_freq);
@@ -2038,7 +2032,7 @@ via IS_ENABLED()):
  	return 0;
  }
  
-@@ -3122,28 +3903,69 @@
+@@ -3122,28 +3897,69 @@
  	debug("cru %p, cic %p, grf %p, sgrf %p, pmucru %p, pmu %p\n", priv->cru,
  	      priv->cic, priv->pmugrf, priv->pmusgrf, priv->pmucru, priv->pmu);
  
@@ -2108,7 +2102,7 @@ via IS_ENABLED()):
  	return 0;
  }
  
-@@ -3153,8 +3975,19 @@
+@@ -3153,8 +3969,19 @@
  
  	priv->pmugrf = syscon_get_first_range(ROCKCHIP_SYSCON_PMUGRF);
  	debug("%s: pmugrf = %p\n", __func__, priv->pmugrf);
