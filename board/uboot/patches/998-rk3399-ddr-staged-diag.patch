@@ -9,21 +9,21 @@ via IS_ENABLED()):
     static .bss variables in TPL) recording 50 -> 400 -> 800 MHz CRU
     register-derived frequencies, separated clk_ret_raw/clk_err, per-rate
     per-channel per-substage training outcomes, MR/cap summaries, and
-    post-init handoff to [0x001f0000, 0x001f1000).
+    post-init handoff at 0x001f0000 only after confirmed bus de-idle.
   * Proper-only arch/arm/mach-rockchip/rk3399/fine3399_ddr_diag.c using
     rk_board_late_init() (preserving misc_init_r()) to validate, copy,
-    and immediately scrub 0x001f0000, snapshot Proper DM RK808/DT/PWM2,
+    and clear only a validated record's magic, snapshot DM RK808/DT/PWM2,
     and export /chosen/fine3399,ddr-diag via fail-safe ft_board_setup()
     without in-place fdt_increase_size().
 - CONFIG_FINE3399_DDR_DIAG_PMIC:
   * Independently isolated TPL bare-metal I2C0 RK808 read-only sampling
-    (skips if PPLL is indeterminate or I2C0 is busy, unified 10 ms budget,
-    CHIP ID mask check, clean restore without replaying START/STOP, and
+    (skips if PPLL is indeterminate or I2C0 is busy, unified 10 ms budget
+    with STOP and restore reserves, separate transfer/STOP errors, ID check,
     explicit valid-field bitmask with ON/SLP/DVS registers reported).
 
 --- a/arch/arm/include/asm/arch-rockchip/fine3399_ddr_diag.h
 +++ b/arch/arm/include/asm/arch-rockchip/fine3399_ddr_diag.h
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,463 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +/*
 + * Fine3399 (RK3399 4GB LPDDR4) Stage-2 observational DDR diagnostics
@@ -51,7 +51,7 @@ via IS_ENABLED()):
 +#define FINE3399_HANDOFF_PHYS		0x001f0000UL
 +#define FINE3399_HANDOFF_SPAN		0x1000UL
 +#define FINE3399_HANDOFF_MAGIC		0x46333944U /* "F39D" */
-+#define FINE3399_HANDOFF_VER		2U
++#define FINE3399_HANDOFF_VER		3U
 +#define FINE3399_BUILD_ID_MAX		48U
 +#define FINE3399_PWM2_BASE		0xff420020UL
 +#define FINE3399_I2C0_BASE		0xff3c0000UL
@@ -114,7 +114,26 @@ via IS_ENABLED()):
 +	FINE3399_PMIC_ERR_I2C_NACK = 5,
 +	FINE3399_PMIC_ERR_ID_MISMATCH = 6,
 +	FINE3399_PMIC_ERR_DM_UNAVAIL = 7,
++	FINE3399_PMIC_ERR_RESTORE = 8,
 +};
++
++enum fine3399_restore_state {
++	FINE3399_RESTORE_NA = 0,
++	FINE3399_RESTORE_OK,
++	FINE3399_RESTORE_FAIL,
++};
++
++static inline const char *fine3399_restore_str(u8 state)
++{
++	switch (state) {
++	case FINE3399_RESTORE_OK:
++		return "OK";
++	case FINE3399_RESTORE_FAIL:
++		return "FAIL";
++	default:
++		return "N/A";
++	}
++}
 +
 +/* Bitmask of valid (successfully read/ACKed) PMIC fields */
 +#define FINE3399_PMIC_F_ID		(1U << 0)
@@ -184,7 +203,7 @@ via IS_ENABLED()):
 +
 +struct fine3399_pmic_obs {
 +	u8 status;
-+	u8 restore_ok;
++	u8 restore;
 +	u8 fail_step;
 +	u8 ppll_reason;
 +	s32 i2c_err;
@@ -193,8 +212,12 @@ via IS_ENABLED()):
 +	u32 ppll_derived_khz;
 +	u32 pmucru_clksel2;
 +	u32 ppll_con[4];
-+	u32 restore_expect;
-+	u32 restore_actual;
++	/* 门控与复用只用 6 位，复用其余空间，保持交接记录大小不变。 */
++	u8 restore_expect;
++	u8 restore_actual;
++	u8 restore_i2c_diff; /* bits 0..2: CON, CLKDIV, IEN */
++	u8 reserved;
++	s32 stop_err;
 +	u16 id_raw;
 +	u8 dcdc_en;
 +	u8 dcdc_pg;
@@ -456,6 +479,8 @@ via IS_ENABLED()):
 +		return "ERR_ID_MISMATCH";
 +	case FINE3399_PMIC_ERR_DM_UNAVAIL:
 +		return "ERR_DM_UNAVAIL";
++	case FINE3399_PMIC_ERR_RESTORE:
++		return "ERR_RESTORE";
 +	default:
 +		return "UNKNOWN";
 +	}
@@ -474,15 +499,14 @@ via IS_ENABLED()):
 +endif
 --- a/arch/arm/mach-rockchip/rk3399/fine3399_ddr_diag.c
 +++ b/arch/arm/mach-rockchip/rk3399/fine3399_ddr_diag.c
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,468 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Fine3399 Stage-2 U-Boot Proper DDR diagnostic consumer & /chosen exporter.
 + *
 + * - Uses rk_board_late_init() so arch/arm/mach-rockchip/board.c:misc_init_r()
 + *   (cpuid#, serial#, ethaddr/eth1addr) remains completely intact.
-+ * - Consumes and immediately scrubs [0x001f0000, 0x001f1000) with explicit
-+ *   D-cache invalidate/flush.
++ * - Consumes validated records once by clearing only the magic word.
 + * - Exports /chosen/fine3399,ddr-diag via ft_board_setup() WITHOUT calling
 + *   fdt_increase_size(), and ALWAYS returns 0 so diagnostics never block boot.
 + */
@@ -588,7 +612,6 @@ via IS_ENABLED()):
 +	size_t i;
 +
 +	memset(p, 0, sizeof(*p));
-+	p->restore_ok = 1;
 +
 +	vc_node = ofnode_path("/i2c@ff3c0000/pmic@1b/regulators/DCDC_REG1");
 +	if (ofnode_valid(vc_node) &&
@@ -651,6 +674,8 @@ via IS_ENABLED()):
 +int rk_board_late_init(void)
 +{
 +	struct fine3399_ddr_handoff raw;
++	const ulong addr = FINE3399_HANDOFF_PHYS;
++	const ulong line = CONFIG_SYS_CACHELINE_SIZE;
 +	size_t crc_off = offsetof(struct fine3399_ddr_handoff, build_id);
 +	size_t bid_len, exp_len;
 +	u32 calc_crc;
@@ -658,14 +683,9 @@ via IS_ENABLED()):
 +	memset(&diag_ctx, 0, sizeof(diag_ctx));
 +	diag_ctx.proper_stimer_us = timer_get_us();
 +
-+	/* Read fixed-size handoff record directly from PoC, then immediately scrub */
-+	invalidate_dcache_range(FINE3399_HANDOFF_PHYS,
-+				FINE3399_HANDOFF_PHYS + FINE3399_HANDOFF_SPAN);
-+	memcpy(&raw, (const void *)FINE3399_HANDOFF_PHYS, sizeof(raw));
-+	memset((void *)FINE3399_HANDOFF_PHYS, 0, FINE3399_HANDOFF_SPAN);
-+	flush_dcache_range(FINE3399_HANDOFF_PHYS,
-+			   FINE3399_HANDOFF_PHYS + FINE3399_HANDOFF_SPAN);
-+	diag_ctx.scrubbed = true;
++	/* 只覆盖固定记录所在的缓存行，不能用未经校验的 total_len 决定边界。 */
++	invalidate_dcache_range(addr, addr + ALIGN(sizeof(raw), line));
++	memcpy(&raw, (const void *)addr, sizeof(raw));
 +
 +	if (raw.magic != FINE3399_HANDOFF_MAGIC) {
 +		diag_ctx.state = HO_MISSING;
@@ -694,6 +714,13 @@ via IS_ENABLED()):
 +					diag_ctx.stale_time = true;
 +			}
 +		}
++	}
++
++	/* 校验失败时不写交接区。scrubbed 仅表示已消费 magic。 */
++	if (diag_ctx.state == HO_OK) {
++		*(volatile u32 *)addr = 0;
++		flush_dcache_range(addr, addr + line);
++		diag_ctx.scrubbed = true;
 +	}
 +
 +	proper_sample_pmic(&diag_ctx);
@@ -791,15 +818,15 @@ via IS_ENABLED()):
 +	u32 m = p->valid_mask;
 +
 +	appendf(buf, cap, pos, trunc,
-+		"%s_pmic stage=%s status=%s valid=0x%x restore_ok=%u",
++		"%s_pmic stage=%s status=%s valid=0x%x restore=%s",
 +		stage, stage, fine3399_pmic_status_str(p->status),
-+		m, p->restore_ok);
-+	if (!p->restore_ok)
-+		appendf(buf, cap, pos, trunc, "(exp=0x%x,act=0x%x)",
-+			p->restore_expect, p->restore_actual);
-+	if (p->i2c_err)
-+		appendf(buf, cap, pos, trunc, " err=%d step=%u ipd=0x%x",
-+			p->i2c_err, p->fail_step, p->i2c_ipd);
++		m, fine3399_restore_str(p->restore));
++	if (p->restore == FINE3399_RESTORE_FAIL)
++		appendf(buf, cap, pos, trunc, "(exp=0x%x,act=0x%x,i2c_diff=0x%x)",
++			p->restore_expect, p->restore_actual, p->restore_i2c_diff);
++	if (p->i2c_err || p->stop_err)
++		appendf(buf, cap, pos, trunc, " err=%d stop_err=%d step=%u ipd=0x%x",
++			p->i2c_err, p->stop_err, p->fail_step, p->i2c_ipd);
 +	if (p->status == FINE3399_PMIC_SKIP_PPLL_UNKNOWN)
 +		appendf(buf, cap, pos, trunc,
 +			" ppll_reason=%s ppll_con3=0x%x clksel2=0x%x",
@@ -1000,7 +1027,7 @@ via IS_ENABLED()):
  
  #define PRESET_SGRF_HOLD(n)	((0x1 << (6 + 16)) | ((n) << 6))
  #define PRESET_GPIO0_HOLD(n)	((0x1 << (7 + 16)) | ((n) << 7))
-@@ -63,6 +76,14 @@
+@@ -63,6 +76,15 @@
  	struct msch_regs *msch;
  };
  
@@ -1009,13 +1036,14 @@ via IS_ENABLED()):
 +	struct fine3399_ddr_handoff h;
 +	u32 cur_train_mhz;
 +	u8 cur_rate_idx;
++	bool bus_ready;
 +};
 +#endif
 +
  struct dram_info {
  	u32 pwrup_srefresh_exit[2];
  	struct chan_info chan[2];
-@@ -76,8 +97,463 @@
+@@ -76,8 +98,467 @@
  	const struct sdram_rk3399_ops *ops;
  	struct ram_info info;
  	struct rk3399_pmugrf_regs *pmugrf;
@@ -1118,74 +1146,80 @@ via IS_ENABLED()):
 +}
 +
 +#if FINE3399_TPL_PMIC
-+static int fine3399_i2c0_send_stop(struct i2c_regs *regs)
-+{
-+	u64 stop_dl = timer_get_us() + 2000ULL;
++/* 所有读操作共用同一截止时间，给 STOP 和固定的寄存器恢复留出余量。 */
++#define FINE3399_PMIC_BUDGET_US		10000ULL
++#define FINE3399_STOP_RESERVE_US	1000ULL
++#define FINE3399_RESTORE_RESERVE_US	100ULL
 +
-+	writel(I2C_IPD_ALL_CLEAN, &regs->ipd);
-+	writel(I2C_CON_EN | I2C_CON_STOP, &regs->con);
-+	writel(I2C_STOPIEN, &regs->ien);
-+	while (!(readl(&regs->ipd) & I2C_STOPIPD)) {
-+		if (timer_get_us() >= stop_dl) {
-+			writel(0, &regs->con);
++static int fine3399_i2c0_wait(struct i2c_regs *regs, u32 event, u64 deadline,
++			      u32 *ipd)
++{
++	for (;;) {
++		*ipd = readl(&regs->ipd);
++		if (*ipd & I2C_NAKRCVIPD)
++			return -EREMOTEIO;
++		if (timer_get_us() >= deadline)
 +			return -ETIMEDOUT;
-+		}
++		if (*ipd & event)
++			return 0;
 +		udelay(1);
 +	}
-+	writel(I2C_STOPIPD, &regs->ipd);
-+	writel(0, &regs->con);
-+	return 0;
 +}
 +
-+static int fine3399_i2c0_read_u8(struct i2c_regs *regs, u8 chip, u8 reg,
-+				 u8 *val, u64 deadline_us, u32 *ipd_out)
++static int fine3399_i2c0_read_u8(struct i2c_regs *regs,
++				 struct fine3399_pmic_obs *p, u8 reg,
++				 u8 *val, u64 stop_by)
 +{
-+	u32 ipd = 0;
-+	int ret = 0;
++	const u64 xfer_by = stop_by - FINE3399_STOP_RESERVE_US;
++	u32 ipd = 0, stop_ipd;
++	u8 data = 0;
++	int ret;
 +
++	/* 预算耗尽时不发起新事务，也不向空闲总线发送 STOP。 */
++	if (timer_get_us() >= xfer_by) {
++		ret = -ETIMEDOUT;
++		goto fail;
++	}
 +	writel(I2C_IPD_ALL_CLEAN, &regs->ipd);
 +	writel(I2C_CON_EN | I2C_CON_START, &regs->con);
 +	writel(I2C_STARTIEN, &regs->ien);
-+	while (!(readl(&regs->ipd) & I2C_STARTIPD)) {
-+		if (timer_get_us() >= deadline_us) {
-+			*ipd_out = readl(&regs->ipd);
-+			fine3399_i2c0_send_stop(regs);
-+			return -ETIMEDOUT;
-+		}
-+		udelay(1);
-+	}
++	ret = fine3399_i2c0_wait(regs, I2C_STARTIPD, xfer_by, &ipd);
++	if (ret)
++		goto stop;
 +	writel(I2C_STARTIPD, &regs->ipd);
 +
-+	writel(I2C_MRXADDR_SET(1, ((u32)chip << 1) | 1U), &regs->mrxaddr);
++	writel(I2C_MRXADDR_SET(1, (FINE3399_RK808_I2C_ADDR << 1) | 1U),
++	       &regs->mrxaddr);
 +	writel(I2C_MRXRADDR_SET(1, reg), &regs->mrxraddr);
 +	writel(I2C_CON_EN | I2C_CON_MOD(I2C_MODE_TRX) | I2C_CON_LASTACK,
 +	       &regs->con);
 +	writel(1, &regs->mrxcnt);
 +	writel(I2C_MBRFIEN | I2C_NAKRCVIEN, &regs->ien);
++	ret = fine3399_i2c0_wait(regs, I2C_MBRFIPD, xfer_by, &ipd);
++	if (!ret)
++		data = (u8)readl(&regs->rxdata[0]);
 +
-+	for (;;) {
-+		ipd = readl(&regs->ipd);
-+		if (ipd & I2C_NAKRCVIPD) {
-+			writel(I2C_NAKRCVIPD, &regs->ipd);
-+			*ipd_out = ipd;
-+			ret = -EREMOTEIO;
-+			break;
-+		}
-+		if (ipd & I2C_MBRFIPD) {
-+			writel(I2C_MBRFIPD, &regs->ipd);
-+			*val = (u8)(readl(&regs->rxdata[0]) & 0xffU);
-+			*ipd_out = ipd;
-+			break;
-+		}
-+		if (timer_get_us() >= deadline_us) {
-+			*ipd_out = ipd;
-+			ret = -ETIMEDOUT;
-+			break;
-+		}
-+		udelay(1);
++stop:
++	/* START 后始终尝试 STOP。两个阶段的错误分开记录，不能互相覆盖。 */
++	writel(I2C_IPD_ALL_CLEAN, &regs->ipd);
++	writel(I2C_CON_EN | I2C_CON_STOP, &regs->con);
++	writel(I2C_STOPIEN, &regs->ien);
++	p->stop_err = fine3399_i2c0_wait(regs, I2C_STOPIPD, stop_by, &stop_ipd);
++	writel(0, &regs->con);
++	writel(I2C_IPD_ALL_CLEAN, &regs->ipd);
++	if (!ret && !p->stop_err) {
++		*val = data;
++		return 0;
 +	}
-+
-+	fine3399_i2c0_send_stop(regs);
++	if (!ret)
++		ipd = stop_ipd;
++fail:
++	p->i2c_ipd = ipd;
++	p->i2c_err = ret;
++	if (!ret)
++		ret = p->stop_err;
++	p->status = ret == -EREMOTEIO ? FINE3399_PMIC_ERR_I2C_NACK :
++				       FINE3399_PMIC_ERR_I2C_TIMEOUT;
 +	return ret;
 +}
 +
@@ -1197,11 +1231,11 @@ via IS_ENABLED()):
 +	struct i2c_regs *regs = (struct i2c_regs *)FINE3399_I2C0_BASE;
 +	u32 ppll_khz = 0, orig_g0, orig_g1, orig_1b, orig_1c;
 +	u32 orig_con, orig_div, orig_ien, orig_fcnt;
-+	u32 sclk_hz, div_cnt, divh = 0, divl = 0, ipd = 0;
++	u32 sclk_hz, div_cnt, divh = 0, divl = 0;
 +	u32 cur_g0, cur_g1, cur_1b, cur_1c, exp_bits, act_bits;
-+	u64 deadline_us;
-+	u8 msb = 0, lsb = 0, v = 0;
-+	int ret;
++	const u64 stop_by = timer_get_us() + FINE3399_PMIC_BUDGET_US -
++			    FINE3399_RESTORE_RESERVE_US;
++	u8 msb, lsb;
 +	static const struct {
 +		u8 reg;
 +		u32 flag;
@@ -1231,7 +1265,6 @@ via IS_ENABLED()):
 +
 +	if (IS_ERR_OR_NULL(pmucru) || IS_ERR_OR_NULL(pmugrf)) {
 +		p->status = FINE3399_PMIC_SKIP_PPLL_UNKNOWN;
-+		p->restore_ok = 1;
 +		return;
 +	}
 +
@@ -1256,7 +1289,6 @@ via IS_ENABLED()):
 +	p->ppll_derived_khz = ppll_khz;
 +	if (p->ppll_reason != FINE3399_CLK_OK || !ppll_khz) {
 +		p->status = FINE3399_PMIC_SKIP_PPLL_UNKNOWN;
-+		p->restore_ok = 1;
 +		return;
 +	}
 +
@@ -1300,26 +1332,12 @@ via IS_ENABLED()):
 +	writel(I2C_CLKDIV_VAL(divl, divh), &regs->clkdiv);
 +	udelay(5);
 +
-+	/* Unified 10 ms budget for all transactions (STOP + restore reserved) */
-+	deadline_us = timer_get_us() + 10000ULL;
-+	ret = fine3399_i2c0_read_u8(regs, FINE3399_RK808_I2C_ADDR, ID_MSB,
-+				    &msb, deadline_us, &ipd);
-+	if (ret) {
++	if (fine3399_i2c0_read_u8(regs, p, ID_MSB, &msb, stop_by)) {
 +		p->fail_step = 1;
-+		p->i2c_err = ret;
-+		p->i2c_ipd = ipd;
-+		p->status = (ret == -EREMOTEIO) ? FINE3399_PMIC_ERR_I2C_NACK :
-+						  FINE3399_PMIC_ERR_I2C_TIMEOUT;
 +		goto restore_all;
 +	}
-+	ret = fine3399_i2c0_read_u8(regs, FINE3399_RK808_I2C_ADDR, ID_LSB,
-+				    &lsb, deadline_us, &ipd);
-+	if (ret) {
++	if (fine3399_i2c0_read_u8(regs, p, ID_LSB, &lsb, stop_by)) {
 +		p->fail_step = 2;
-+		p->i2c_err = ret;
-+		p->i2c_ipd = ipd;
-+		p->status = (ret == -EREMOTEIO) ? FINE3399_PMIC_ERR_I2C_NACK :
-+						  FINE3399_PMIC_ERR_I2C_TIMEOUT;
 +		goto restore_all;
 +	}
 +
@@ -1332,19 +1350,11 @@ via IS_ENABLED()):
 +
 +	p->status = FINE3399_PMIC_OK;
 +	for (i = 0; i < ARRAY_SIZE(regs_to_read); i++) {
-+		ret = fine3399_i2c0_read_u8(regs, FINE3399_RK808_I2C_ADDR,
-+					    regs_to_read[i].reg, &v,
-+					    deadline_us, &ipd);
-+		if (ret) {
++		if (fine3399_i2c0_read_u8(regs, p, regs_to_read[i].reg,
++					   targets[i], stop_by)) {
 +			p->fail_step = regs_to_read[i].step;
-+			p->i2c_err = ret;
-+			p->i2c_ipd = ipd;
-+			p->status = (ret == -EREMOTEIO) ?
-+				FINE3399_PMIC_ERR_I2C_NACK :
-+				FINE3399_PMIC_ERR_I2C_TIMEOUT;
 +			break;
 +		}
-+		*targets[i] = v;
 +		p->valid_mask |= regs_to_read[i].flag;
 +	}
 +
@@ -1354,6 +1364,14 @@ via IS_ENABLED()):
 +	writel(orig_ien, &regs->ien);
 +	writel(orig_div, &regs->clkdiv);
 +	writel(orig_con & ~(I2C_CON_START | I2C_CON_STOP), &regs->con);
++	/* 关钟前只核对稳定配置位，排除 CON 的 START/STOP、版本位与 IPD。 */
++	if ((readl(&regs->con) ^ orig_con) &
++	    (I2C_CON_EN | I2C_CON_MASK | I2C_CON_LASTACK | I2C_CON_ACTACK | 0xff00U))
++		p->restore_i2c_diff |= 1U;
++	if (readl(&regs->clkdiv) != orig_div)
++		p->restore_i2c_diff |= 2U;
++	if ((readl(&regs->ien) ^ orig_ien) & 0x7fU)
++		p->restore_i2c_diff |= 4U;
 +	writel((3U << (14 + 16)) | (orig_1b & (3U << 14)), &pmugrf->gpio1b_iomux);
 +	writel((3U << (0 + 16)) | (orig_1c & 3U), &pmugrf->gpio1c_iomux);
 +
@@ -1373,7 +1391,13 @@ via IS_ENABLED()):
 +		   (((cur_1b >> 14) & 3U) << 2) | ((cur_1c & 3U) << 4);
 +	p->restore_expect = exp_bits;
 +	p->restore_actual = act_bits;
-+	p->restore_ok = (exp_bits == act_bits) ? 1 : 0;
++	if (exp_bits != act_bits || p->restore_i2c_diff) {
++		p->restore = FINE3399_RESTORE_FAIL;
++		if (p->status == FINE3399_PMIC_OK)
++			p->status = FINE3399_PMIC_ERR_RESTORE;
++	} else {
++		p->restore = FINE3399_RESTORE_OK;
++	}
 +}
 +#endif
 +
@@ -1404,6 +1428,14 @@ via IS_ENABLED()):
 +		(volatile struct fine3399_ddr_handoff *)FINE3399_HANDOFF_PHYS;
 +	struct fine3399_ddr_handoff *h = &dram->diag.h;
 +	size_t crc_off = offsetof(struct fine3399_ddr_handoff, build_id);
++
++	/* 切频失败可能被上层忽略。未确认退出 idle 时不能触碰 DRAM。 */
++	if (!dram->diag.bus_ready ||
++	    ((readl(&dram->pmu->pmu_bus_idle_req) |
++	      readl(&dram->pmu->pmu_bus_idle_st)) & (0x3U << 18))) {
++		printf("[DDR-DIAG] handoff=SKIP_BUS_IDLE\n");
++		return;
++	}
 +
 +	h->magic = 0;
 +	h->version = FINE3399_HANDOFF_VER;
@@ -1479,7 +1511,7 @@ via IS_ENABLED()):
  struct sdram_rk3399_ops {
  	int (*data_training_first)(struct dram_info *dram, u32 channel, u8 rank,
  				   struct rk3399_sdram_params *sdram);
-@@ -819,6 +1295,10 @@
+@@ -819,6 +1300,10 @@
  			if (count > 1000) {
  				printf("%s: Failed to init pctl channel 0\n",
  				       __func__);
@@ -1490,7 +1522,7 @@ via IS_ENABLED()):
  				while (1)
  					;
  			}
-@@ -856,6 +1336,10 @@
+@@ -856,6 +1341,10 @@
  			if (count > 1000) {
  				printf("%s: Failed to init pctl channel 1\n",
  				       __func__);
@@ -1501,7 +1533,7 @@ via IS_ENABLED()):
  				while (1)
  					;
  			}
-@@ -1387,7 +1871,18 @@
+@@ -1387,7 +1876,18 @@
  	struct chan_info *chan = &dram->chan[channel];
  	u32 *denali_phy = chan->publ->denali_phy;
  	int ret;
@@ -1520,7 +1552,7 @@ via IS_ENABLED()):
  	/* PHY_927 PHY_PAD_DQS_DRIVE  RPULL offset_22 */
  	setbits_le32(&denali_phy[927], (1 << 22));
  
-@@ -1408,7 +1903,7 @@
+@@ -1408,7 +1908,7 @@
  
  	/* ca training(LPDDR4,LPDDR3 support) */
  	if ((training_flag & PI_CA_TRAINING) == PI_CA_TRAINING) {
@@ -1529,7 +1561,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training ca failed\n", __func__);
  			return ret;
-@@ -1417,7 +1912,7 @@
+@@ -1417,7 +1917,7 @@
  
  	/* write leveling(LPDDR4,LPDDR3,DDR3 support) */
  	if ((training_flag & PI_WRITE_LEVELING) == PI_WRITE_LEVELING) {
@@ -1538,7 +1570,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training wl failed\n", __func__);
  			return ret;
-@@ -1426,7 +1921,7 @@
+@@ -1426,7 +1926,7 @@
  
  	/* read gate training(LPDDR4,LPDDR3,DDR3 support) */
  	if ((training_flag & PI_READ_GATE_TRAINING) == PI_READ_GATE_TRAINING) {
@@ -1547,7 +1579,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training rg failed\n", __func__);
  			return ret;
-@@ -1435,7 +1930,7 @@
+@@ -1435,7 +1935,7 @@
  
  	/* read leveling(LPDDR4,LPDDR3,DDR3 support) */
  	if ((training_flag & PI_READ_LEVELING) == PI_READ_LEVELING) {
@@ -1556,7 +1588,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training rl failed\n", __func__);
  			return ret;
-@@ -1444,7 +1939,7 @@
+@@ -1444,7 +1944,7 @@
  
  	/* wdq leveling(LPDDR4 support) */
  	if ((training_flag & PI_WDQ_LEVELING) == PI_WDQ_LEVELING) {
@@ -1565,7 +1597,7 @@ via IS_ENABLED()):
  		if (ret < 0) {
  			debug("%s: data training wdql failed\n", __func__);
  			return ret;
-@@ -1774,11 +2269,25 @@
+@@ -1774,11 +2274,25 @@
   * rank = 1: cs0
   * rank = 2: cs1
   */
@@ -1591,7 +1623,7 @@ via IS_ENABLED()):
  	writel(((1 << 16) | (((rank == 2) ? 1 : 0) << 8) | mr_num) << 8,
  	       &ddr_pctl_regs->denali_ctl[118]);
  
-@@ -1787,6 +2296,14 @@
+@@ -1787,6 +2301,14 @@
  		udelay(1);
  
  		if (timeout <= 0) {
@@ -1606,7 +1638,7 @@ via IS_ENABLED()):
  			printf("%s: pctl timeout!\n", __func__);
  			return -ETIMEDOUT;
  		}
-@@ -1794,6 +2311,29 @@
+@@ -1794,6 +2316,29 @@
  		timeout--;
  	}
  
@@ -1636,7 +1668,7 @@ via IS_ENABLED()):
  	if (!(readl(&ddr_pctl_regs->denali_ctl[203]) & (1 << 12))) {
  		*buf = readl(&ddr_pctl_regs->denali_ctl[119]) & 0xFF;
  	} else {
-@@ -1801,6 +2341,7 @@
+@@ -1801,6 +2346,7 @@
  		       readl(&ddr_pctl_regs->denali_ctl[17]) & 0x3);
  		*buf = 0;
  	}
@@ -1644,7 +1676,7 @@ via IS_ENABLED()):
  
  	setbits_le32(&ddr_pctl_regs->denali_ctl[205], (1 << 21) | (1 << 12));
  
-@@ -1820,10 +2361,17 @@
+@@ -1820,10 +2366,17 @@
  	void __iomem *addr = NULL;
  	int ret = 0;
  	u32 val;
@@ -1662,7 +1694,7 @@ via IS_ENABLED()):
  		ret = -EPERM;
  		goto end;
  	}
-@@ -1876,9 +2424,15 @@
+@@ -1876,9 +2429,15 @@
  	val = readl(addr);
  	writel(val + 1, addr);
  
@@ -1678,7 +1710,7 @@ via IS_ENABLED()):
  
  	if (mr5 == 0 || mr12 != 0x4d || mr14 != 0x4d) {
  		ret = -EINVAL;
-@@ -1896,6 +2450,25 @@
+@@ -1896,6 +2455,25 @@
  
  	set_ddr_stride(dram->pmusgrf, stride);
  
@@ -1704,7 +1736,7 @@ via IS_ENABLED()):
  	return ret;
  }
  
-@@ -2431,10 +3004,21 @@
+@@ -2431,10 +3009,21 @@
  	clrsetbits_le32(&denali_phy[939], 0x3 << 17, speed << 17);
  
  	if (params_cfg->base.dramtype == LPDDR4) {
@@ -1726,7 +1758,7 @@ via IS_ENABLED()):
  		set_lpddr4_dq_odt(&dram->chan[channel], params_cfg,
  				  ctl_fn, true, true, mr5);
  		set_lpddr4_ca_odt(&dram->chan[channel], params_cfg,
-@@ -2510,7 +3094,24 @@
+@@ -2510,7 +3099,24 @@
  		;
  
  	ret_clk = clk_set_rate(&dram->ddr_clk, hz);
@@ -1751,7 +1783,7 @@ via IS_ENABLED()):
  		printf("%s clk set failed %d\n", __func__, ret_clk);
  		return ret_clk;
  	}
-@@ -2530,10 +3131,57 @@
+@@ -2530,10 +3136,57 @@
  	/* lpddr4 ctl2 can not do training, all training will fail */
  	if (!(params->base.dramtype == LPDDR4 && fn == 2)) {
  		for (channel = 0; channel < 2; channel++) {
@@ -1810,7 +1842,7 @@ via IS_ENABLED()):
  			if (ret)
  				printf("%s: channel %d training failed!\n",
  				       __func__, channel);
-@@ -2551,12 +3199,44 @@
+@@ -2551,12 +3204,47 @@
  			    u32 ctl_fn)
  {
  	u32 phy_fn;
@@ -1833,8 +1865,11 @@ via IS_ENABLED()):
 +
  	lpddr4_set_phy(dram, params, phy_fn, &dfs_cfgs_lpddr4[ctl_fn]);
 +#if FINE3399_TPL_DIAG
++	/* 每次切频重新确认。只有越过 deidle 等待的路径才会返回 0。 */
++	dram->diag.bus_ready = false;
 +	diag_ctl_ret = lpddr4_set_ctl(dram, params, ctl_fn,
 +				      dfs_cfgs_lpddr4[ctl_fn].base.ddr_freq);
++	dram->diag.bus_ready = diag_ctl_ret == 0;
 +	if (ctl_fn < 2)
 +		dram->diag.h.rate[ctl_fn].ctl_ret = diag_ctl_ret;
 +	printf("[DDR-DIAG] stage=rate%u action=exit ctl_fn=%u target_mhz=%u clk_ret_raw=%d clk_err=%d ctl_ret=%d rate_ret=0 ch0=%s ch1=%s\n",
@@ -1855,7 +1890,7 @@ via IS_ENABLED()):
  
  	if (IS_ENABLED(CONFIG_RAM_ROCKCHIP_DEBUG))
  		printf("%s: change freq to %dMHz %d, %d\n", __func__,
-@@ -2916,15 +3596,28 @@
+@@ -2916,15 +3604,28 @@
  	u32 tmp, ret;
  
  	debug("Starting SDRAM initialization...\n");
@@ -1884,7 +1919,7 @@ via IS_ENABLED()):
  	for (ch = 0; ch < 2; ch++) {
  		params->ch[ch].cap_info.rank = 2;
  		for (rank = 2; rank != 0; rank--) {
-@@ -2940,7 +3633,15 @@
+@@ -2940,7 +3641,15 @@
  			}
  
  			/* start to trigger initialization */
@@ -1900,7 +1935,7 @@ via IS_ENABLED()):
  
  			/* LPDDR2/LPDDR3 need to wait DAI complete, max 10us */
  			if (dramtype == LPDDR3)
-@@ -2961,7 +3662,19 @@
+@@ -2961,7 +3670,19 @@
  		}
  		/* Computed rank with associated channel number */
  		params->ch[ch].cap_info.rank = rank;
@@ -1920,7 +1955,7 @@ via IS_ENABLED()):
  
  #if defined(CONFIG_RAM_ROCKCHIP_LPDDR4)
  	/* LPDDR4 needs to be trained at 400MHz */
-@@ -2970,12 +3683,20 @@
+@@ -2970,12 +3691,20 @@
  #endif
  
  	params->base.num_channels = 0;
@@ -1941,7 +1976,7 @@ via IS_ENABLED()):
  			clear_channel_params(params, 1);
  			continue;
  		}
-@@ -2991,6 +3712,13 @@
+@@ -2991,6 +3720,13 @@
  			set_ddr_stride(dram->pmusgrf, 0x18);
  
  		if (dram_detect_cap(dram, params, channel)) {
@@ -1955,7 +1990,7 @@ via IS_ENABLED()):
  			printf("Cap error!\n");
  			continue;
  		}
-@@ -3000,10 +3728,34 @@
+@@ -3000,10 +3736,34 @@
  		cap_info->ddrconfig =
  			calculate_ddrconfig(params, channel);
  		if (-1 == cap_info->ddrconfig) {
@@ -1990,7 +2025,7 @@ via IS_ENABLED()):
  		params->base.num_channels++;
  		set_ddrconfig(chan, params, channel, cap_info->ddrconfig);
  		set_cap_relate_config(chan, params, channel);
-@@ -3013,17 +3765,40 @@
+@@ -3013,17 +3773,40 @@
  		printf("%s: ", __func__);
  		sdram_print_dram_type(params->base.dramtype);
  		printf(" - %dMHz failed!\n", params->base.ddr_freq);
@@ -2032,7 +2067,7 @@ via IS_ENABLED()):
  	return 0;
  }
  
-@@ -3122,28 +3897,69 @@
+@@ -3122,28 +3905,70 @@
  	debug("cru %p, cic %p, grf %p, sgrf %p, pmucru %p, pmu %p\n", priv->cru,
  	      priv->cic, priv->pmugrf, priv->pmusgrf, priv->pmucru, priv->pmu);
  
@@ -2045,12 +2080,13 @@ via IS_ENABLED()):
 +	       U_BOOT_TIME, priv->diag.h.glb_rst_st);
 +#if FINE3399_TPL_PMIC
 +	fine3399_tpl_sample_pmic(priv);
-+	printf("[DDR-DIAG] stage=tpl_pmic status=%s restore_ok=%u valid=0x%x id=0x%04x err=%d step=%u\n",
++	printf("[DDR-DIAG] stage=tpl_pmic status=%s restore=%s valid=0x%x id=0x%04x err=%d stop_err=%d step=%u\n",
 +	       fine3399_pmic_status_str(priv->diag.h.tpl_pmic.status),
-+	       priv->diag.h.tpl_pmic.restore_ok,
++	       fine3399_restore_str(priv->diag.h.tpl_pmic.restore),
 +	       priv->diag.h.tpl_pmic.valid_mask,
 +	       priv->diag.h.tpl_pmic.id_raw,
 +	       priv->diag.h.tpl_pmic.i2c_err,
++	       priv->diag.h.tpl_pmic.stop_err,
 +	       priv->diag.h.tpl_pmic.fail_step);
 +#else
 +	priv->diag.h.tpl_pmic.status = FINE3399_PMIC_DISABLED;
@@ -2102,7 +2138,7 @@ via IS_ENABLED()):
  	return 0;
  }
  
-@@ -3153,8 +3969,19 @@
+@@ -3153,8 +3978,19 @@
  
  	priv->pmugrf = syscon_get_first_range(ROCKCHIP_SYSCON_PMUGRF);
  	debug("%s: pmugrf = %p\n", __func__, priv->pmugrf);

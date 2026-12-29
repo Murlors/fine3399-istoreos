@@ -387,6 +387,9 @@ if [ "$BOARD_ONLY" -eq 1 ]; then
 		--expected-build-id "$ID_D0P0" \
 		--label diag0-pmic0
 
+	echo "==> Testing patched DDR diagnostics with simulated I2C and handoff RAM"
+	python3 "$REPO_DIR/tests/check_ddr_diag.py" "$UBOOT_BUILD_DIR" | tee "$BOARD_OUT/ddr-host-test.txt"
+
 	echo "==> Building isolated U-Boot ($ID_D1P0, CCACHE_DISABLE=1)"
 	make package/boot/uboot-rockchip/clean -j"$JOBS"
 	(
