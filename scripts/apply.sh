@@ -159,12 +159,28 @@ if [ -d "$REPO_DIR/board/uboot/patches" ]; then
 fi
 
 echo "==> Generating U-Boot 2025.10 board patch"
+UBOOT_STAGE=$(mktemp -d)
+cp "$REPO_DIR/board/uboot/fine3399-rk3399_defconfig" "$UBOOT_STAGE/"
+cp "$REPO_DIR/board/uboot/rk3399-fine3399-u-boot.dtsi" "$UBOOT_STAGE/"
+python3 - "$REPO_DIR/board/kernel/rk3399-fine3399.dts" "$UBOOT_STAGE/rk3399-fine3399.dts" <<'PY'
+import sys
+from pathlib import Path
+
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+text = src.read_text(encoding="utf-8")
+old = "#include <rockchip/rk3399.dtsi>"
+new = '#include "rk3399.dtsi"'
+if old not in text:
+    raise SystemExit(f"Expected {old!r} in {src}")
+dst.write_text(text.replace(old, new, 1), encoding="utf-8")
+PY
 python3 "$REPO_DIR/tools/mkpatch.py" \
-	--base "$REPO_DIR/board/uboot" \
+	--base "$UBOOT_STAGE" \
 	--out "$WORKDIR/package/boot/uboot-rockchip/patches/999-add-fine3399.patch" \
 	"fine3399-rk3399_defconfig:configs/fine3399-rk3399_defconfig" \
 	"rk3399-fine3399.dts:dts/upstream/src/arm64/rockchip/rk3399-fine3399.dts" \
 	"rk3399-fine3399-u-boot.dtsi:arch/arm/dts/rk3399-fine3399-u-boot.dtsi"
+rm -rf "$UBOOT_STAGE"
 
 echo "==> Registering fine3399-rk3399 in package/boot/uboot-rockchip/Makefile"
 python3 - "$WORKDIR/package/boot/uboot-rockchip/Makefile" "$REPO_DIR/board/uboot.mk" <<'PY'
