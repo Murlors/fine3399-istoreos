@@ -8,6 +8,33 @@
 - **内核与硬件驱动同源**：主线 `U-Boot 2025.10`（搭配 Rockchip 官方 `rk3399_ddr_800MHz_v1.30.bin` LPDDR4 TPL 与开源 TF-A）+ `Linux 6.12`，内置 ST7735S 小屏驱动、双千兆口大核中断优化与常用代理内核模块，无 `kmod-*` 版本错配。
 - **对齐官方基线 + 原生 OTA**：锁定 KoolCenter 官方同芯片 `r4s`（RK3399）正式版源码与 feeds，支持后台一键在线升级。
 
+<p align="center">
+  <img src="docs/images/lcd-demo.webp" alt="Fine3399 0.96 寸小屏 4 页平滑轮播演示（待机、实时网速、硬件状态、网络摘要）" width="640">
+</p>
+
+<table align="center">
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/lcd-idle-desk.webp" alt="书桌夜景待机" width="320"><br>
+      <sub>书桌夜景待机（<code>desk</code>）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/lcd-transfer-amber.webp" alt="Braun Amber 配色" width="320"><br>
+      <sub><code>braun_amber</code> 配色</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/lcd-alert-hot.webp" alt="高温告警" width="320"><br>
+      <sub>高温告警</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/lcd-alert-wandown.webp" alt="断网告警" width="320"><br>
+      <sub>断网告警</sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## 硬件支持与默认配置
@@ -139,5 +166,6 @@ files/               # 运行期覆盖（网口顺序/MAC、overlay 自动扩容
 scripts/             # 源码准备、板级注入与构建脚本
 tools/               # 上游检测、镜像校验与 OTA 元数据脚本
 tests/               # 本地单元测试
+docs/images/         # README 小屏效果预览图（WebP）
 .github/workflows/   # 上游检测与固件构建工作流
 ```
