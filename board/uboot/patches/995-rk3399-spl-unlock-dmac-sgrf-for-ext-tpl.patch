@@ -1,0 +1,62 @@
+--- a/arch/arm/mach-rockchip/rk3399/rk3399.c
++++ b/arch/arm/mach-rockchip/rk3399/rk3399.c
+@@ -16,6 +16,8 @@
+ #include <asm/arch-rockchip/gpio.h>
+ #include <asm/arch-rockchip/grf_rk3399.h>
+ #include <asm/arch-rockchip/hardware.h>
++#include <linux/delay.h>
++#include <linux/err.h>
+ #include <asm/gpio.h>
+ #include <linux/bitops.h>
+ #include <linux/printk.h>
+@@ -227,10 +229,50 @@
+ # else
+ void __weak led_setup(void)
+ {
++}
++
++#if IS_ENABLED(CONFIG_ROCKCHIP_EXTERNAL_TPL)
++static void rk3399_sgrf_dmac_ns_init(void)
++{
++	struct rk3399_pmusgrf_regs *sgrf =
++		syscon_get_first_range(ROCKCHIP_SYSCON_PMUSGRF);
++	struct rockchip_cru *cru = rockchip_get_cru();
++
++	if (IS_ERR_OR_NULL(sgrf) || IS_ERR_OR_NULL(cru))
++		return;
++
++	/*
++	 * Rockchip closed-source rk3399_ddr_* external TPL locks DMAC0/DMAC1
++	 * into TrustZone Secure-Only via SGRF_SOC_CON8..15, expecting Rockchip
++	 * proprietary BL31 to switch them back to Non-Secure. Upstream TF-A
++	 * leaves SGRF_SOC_CON8..15 untouched, breaking Linux PL330 AMBA probe
++	 * (and SPI2/ST7735S LCD). Restore exact rk3399_bl31_v1.36.elf values.
++	 */
++	writel(0xfffffff8, &sgrf->soc_con8);
++	writel(0xffff0fff, &sgrf->soc_con9);
++	writel(0xffff0000, &sgrf->soc_con10);
++	writel(0x00080008, &cru->softrst_con[10]);
++	udelay(5);
++	writel(0x00080000, &cru->softrst_con[10]);
++	udelay(5);
++
++	writel(0xffff0008, &sgrf->soc_con11);
++	writel(0xffff0fff, &sgrf->soc_con12);
++	writel(0xffff0000, &sgrf->soc_con13);
++	writel(0xffffffff, &sgrf->soc_con14);
++	writel(0xffffffff, &sgrf->soc_con15);
++	writel(0x00100010, &cru->softrst_con[10]);
++	udelay(5);
++	writel(0x00100000, &cru->softrst_con[10]);
++	udelay(5);
+ }
++#endif
+ 
+ void spl_board_init(void)
+ {
++#if IS_ENABLED(CONFIG_ROCKCHIP_EXTERNAL_TPL)
++	rk3399_sgrf_dmac_ns_init();
++#endif
+ 	led_setup();
+ }
+ #endif

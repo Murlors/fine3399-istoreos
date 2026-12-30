@@ -14,12 +14,7 @@ JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 USE_CCACHE=0
 TOOLCHAIN_ONLY=0
 SKIP_TOOLCHAIN=0
-BOARD_ONLY=0
-DEFCONFIG_ONLY=0
-SKIP_FAST_FAIL=0
 WITH_IMAGEBUILDER=0
-DDR_DIAG=0
-DDR_DIAG_PMIC=0
 IB_OUT=""
 BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d%H)
 
@@ -32,12 +27,7 @@ while [ "$#" -gt 0 ]; do
 		--ccache) USE_CCACHE=1; shift ;;
 		--toolchain-only) TOOLCHAIN_ONLY=1; shift ;;
 		--skip-toolchain) SKIP_TOOLCHAIN=1; shift ;;
-		--board-only) BOARD_ONLY=1; shift ;;
-		--defconfig-only) DEFCONFIG_ONLY=1; shift ;;
-		--skip-fast-fail) SKIP_FAST_FAIL=1; shift ;;
 		--with-imagebuilder) WITH_IMAGEBUILDER=1; shift ;;
-		--ddr-diag) DDR_DIAG=1; shift ;;
-		--ddr-diag-pmic) DDR_DIAG=1; DDR_DIAG_PMIC=1; shift ;;
 		--imagebuilder-out) IB_OUT="$2"; shift 2 ;;
 		--build-date) BUILD_DATE="$2"; shift 2 ;;
 		*) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -60,10 +50,6 @@ OPENWRT_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])
 ISTOREOS_COMMIT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["istoreos"]["commit"])' "$LOCK_FILE")
 ANCHOR_RELEASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["anchor"]["release"])' "$LOCK_FILE")
 SHORT_COMMIT="${ISTOREOS_COMMIT:0:7}"
-FINE3399_REPO_REV=$(git -C "$REPO_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo "nogit")
-if [ "$FINE3399_REPO_REV" != "nogit" ] && [ -n "$(git -C "$REPO_DIR" status --porcelain 2>/dev/null || true)" ]; then
-	FINE3399_REPO_REV="${FINE3399_REPO_REV}-dirty"
-fi
 
 cd "$WORKDIR"
 
@@ -130,6 +116,7 @@ echo "==> Checking core board and iStoreOS config invariants"
 missing_syms=()
 for sym in \
 	"CONFIG_TARGET_rockchip_armv8_DEVICE_rumu3f_fine3399=y" \
+	"CONFIG_PACKAGE_trusted-firmware-a-rk3399-tpl=y" \
 	"CONFIG_TARGET_ROOTFS_SQUASHFS=y" \
 	"CONFIG_IMAGEOPT=y" \
 	"CONFIG_VERSIONOPT=y" \
@@ -155,11 +142,6 @@ if [ "${#missing_syms[@]}" -gt 0 ]; then
 		awk -v sym="$pkg" '$0 ~ "^[[:space:]]*(menu)?config " sym "$"{p=1} p{print; if (/^[[:space:]]*$/) p=0}' tmp/.config-package.in >&2 || true
 	done
 	exit 1
-fi
-
-if [ "$DEFCONFIG_ONLY" -eq 1 ]; then
-	echo "==> Defconfig invariant check passed"
-	exit 0
 fi
 
 if [ "$TOOLCHAIN_ONLY" -eq 1 ]; then
@@ -272,191 +254,60 @@ print(
 PY
 fi
 
-# Download sources up front:
-# - Full mode downloads everything and marks .dl-complete so CI can persist dl/
-#   even if a later compilation step fails.
-# - Board-only mode only prefetches kernel + TF-A + U-Boot to keep iteration fast.
-if [ "$BOARD_ONLY" -eq 1 ]; then
-	run_download "board sources (kernel, TF-A, U-Boot)" 4 \
-		target/linux/download \
-		package/boot/arm-trusted-firmware-rockchip/download \
-		package/boot/uboot-rockchip/download
-else
-	run_download "all selected package sources" 8 download
-	find dl -size -1024c -exec ls -l {} \;
-	touch "$WORKDIR/.dl-complete"
-fi
+# Download all selected package sources up front and mark .dl-complete so CI
+# can persist dl/ even if a later compilation step fails.
+run_download "all selected package sources" 8 download
+find dl -size -1024c -exec ls -l {} \;
+touch "$WORKDIR/.dl-complete"
 
-# Fast-fail Fine3399 board stage: compile kernel+DTS, TF-A+U-Boot, and our
+# Fast-fail Fine3399 board stage: compile kernel+DTS, TF-A+rkbin+U-Boot, and our
 # three local hardware packages FIRST so board regressions fail in minutes
 # instead of after building Docker/Samba/LuCI.
-if [ "$BOARD_ONLY" -eq 1 ] || [ "$SKIP_FAST_FAIL" -eq 0 ]; then
-	run_make "Board stage 1/3: Linux 6.12 kernel, DTS, and rockchip kmods" \
-		target/linux/compile
-	run_make "Board stage 1b/3: Fine3399 Linux DTB (image-rk3399-fine3399.dtb)" \
-		target/linux/dtb
+run_make "Board stage 1/3: Linux 6.12 kernel, DTS, and rockchip kmods" \
+	target/linux/compile
+run_make "Board stage 1b/3: Fine3399 Linux DTB (image-rk3399-fine3399.dtb)" \
+	target/linux/dtb
 
-	# Verify RK3399 VOP1 actually made it into the kernel config and rockchipdrm.ko
-	# (guards against stale tmp/info/.packageinfo-kernel_linux dropping CONFIG_ROCKCHIP_VOP=y).
-	LINUX_CFG=$(find "$WORKDIR/build_dir" -maxdepth 4 -path '*/linux-rockchip_armv8/linux-*/.config' | head -n 1 || true)
-	DRM_KO=$(find "$WORKDIR/build_dir" -maxdepth 9 -path '*/linux-rockchip_armv8/linux-*/drivers/gpu/drm/rockchip/rockchipdrm.ko' | head -n 1 || true)
-	[ -f "$LINUX_CFG" ] || { echo "Compiled Linux .config not found under $WORKDIR/build_dir" >&2; exit 1; }
-	[ -f "$DRM_KO" ] || { echo "Compiled rockchipdrm.ko not found under $WORKDIR/build_dir" >&2; exit 1; }
-	for ksym in \
-		'CONFIG_ROCKCHIP_VOP=y' \
-		'CONFIG_IKCONFIG=y' \
-		'CONFIG_IKCONFIG_PROC=y' \
-		'CONFIG_MEMTEST=y'; do
-		if ! grep -Fxq "$ksym" "$LINUX_CFG"; then
-			echo "$ksym missing from compiled kernel config: $LINUX_CFG" >&2
-			exit 1
-		fi
-	done
-	if ! LC_ALL=C grep -aFq 'vop_platform_driver' "$DRM_KO"; then
-		echo "RK3399 vop_platform_driver missing from compiled rockchipdrm.ko: $DRM_KO" >&2
+# Verify RK3399 VOP1 actually made it into the kernel config and rockchipdrm.ko
+# (guards against stale tmp/info/.packageinfo-kernel_linux dropping CONFIG_ROCKCHIP_VOP=y).
+LINUX_CFG=$(find "$WORKDIR/build_dir" -maxdepth 4 -path '*/linux-rockchip_armv8/linux-*/.config' | head -n 1 || true)
+DRM_KO=$(find "$WORKDIR/build_dir" -maxdepth 9 -path '*/linux-rockchip_armv8/linux-*/drivers/gpu/drm/rockchip/rockchipdrm.ko' | head -n 1 || true)
+[ -f "$LINUX_CFG" ] || { echo "Compiled Linux .config not found under $WORKDIR/build_dir" >&2; exit 1; }
+[ -f "$DRM_KO" ] || { echo "Compiled rockchipdrm.ko not found under $WORKDIR/build_dir" >&2; exit 1; }
+if ! grep -Fxq 'CONFIG_ROCKCHIP_VOP=y' "$LINUX_CFG"; then
+	echo "CONFIG_ROCKCHIP_VOP=y missing from compiled kernel config: $LINUX_CFG" >&2
+	exit 1
+fi
+if ! LC_ALL=C grep -aFq 'vop_platform_driver' "$DRM_KO"; then
+	echo "RK3399 vop_platform_driver missing from compiled rockchipdrm.ko: $DRM_KO" >&2
+	exit 1
+fi
+STMMAC_OBJ=$(find "$WORKDIR/build_dir" -maxdepth 9 -path '*/linux-rockchip_armv8/linux-*/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.o' | head -n 1 || true)
+[ -f "$STMMAC_OBJ" ] || { echo "Compiled stmmac_ethtool.o not found under $WORKDIR/build_dir" >&2; exit 1; }
+for stat_name in tx_empty_tail_pkts tx_empty_tail_frags; do
+	if ! LC_ALL=C grep -aFq "$stat_name" "$STMMAC_OBJ"; then
+		echo "Expected stmmac ethtool stat '$stat_name' missing from $STMMAC_OBJ" >&2
 		exit 1
 	fi
-	STMMAC_OBJ=$(find "$WORKDIR/build_dir" -maxdepth 9 -path '*/linux-rockchip_armv8/linux-*/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.o' | head -n 1 || true)
-	[ -f "$STMMAC_OBJ" ] || { echo "Compiled stmmac_ethtool.o not found under $WORKDIR/build_dir" >&2; exit 1; }
-	for stat_name in tx_empty_tail_pkts tx_empty_tail_frags; do
-		if ! LC_ALL=C grep -aFq "$stat_name" "$STMMAC_OBJ"; then
-			echo "Expected stmmac ethtool stat '$stat_name' missing from $STMMAC_OBJ" >&2
-			exit 1
-		fi
-	done
+done
 
-	if [ "$BOARD_ONLY" -eq 1 ]; then
-		# Isolate diag0-pmic0, diag1-pmic0, diag1-pmic1 U-Boot builds from stale stamps & ccache.
-		make package/boot/uboot-rockchip/clean -j"$JOBS"
-		(
-			export CCACHE_DISABLE=1
-			run_make "Board stage 2a: RK3399 TF-A and U-Boot 2025.10 (diag0-pmic0)" \
-				package/boot/arm-trusted-firmware-rockchip/compile \
-				package/boot/uboot-rockchip/compile \
-				FINE3399_DDR_DIAG=0 FINE3399_DDR_DIAG_PMIC=0 FINE3399_REPO_REV="$FINE3399_REPO_REV"
-		)
-	else
-		run_make "Board stage 2/3: RK3399 TF-A and U-Boot 2025.10 (diag=$DDR_DIAG pmic=$DDR_DIAG_PMIC)" \
-			package/boot/arm-trusted-firmware-rockchip/compile \
-			package/boot/uboot-rockchip/compile \
-			FINE3399_DDR_DIAG="$DDR_DIAG" FINE3399_DDR_DIAG_PMIC="$DDR_DIAG_PMIC" FINE3399_REPO_REV="$FINE3399_REPO_REV"
-	fi
-	run_make "Board stage 3/3: Fine3399 LCD driver, daemon, and Wi-Fi NVRAM" \
-		package/feeds/fine3399/fine3399-st7735s/compile \
-		package/feeds/fine3399/fine3399-lcd/compile \
-		package/feeds/fine3399/fine3399-wifi-nvram/compile
-fi
+run_make "Board stage 2a/3: RK3399 TF-A and rkbin LPDDR4 TPL" \
+	package/boot/arm-trusted-firmware-rockchip/compile \
+	package/boot/rkbin/compile
+run_make "Board stage 2b/3: Fine3399 U-Boot 2025.10" \
+	package/boot/uboot-rockchip/compile
 
-if [ "$BOARD_ONLY" -eq 1 ]; then
-	BOARD_OUT="$DIST_DIR/board-check"
-	rm -rf "$BOARD_OUT"
-	mkdir -p "$BOARD_OUT"
+UBOOT_CFG=$(find "$WORKDIR/build_dir" -maxdepth 4 -path '*/u-boot-fine3399-rk3399/u-boot-*/.config' | head -n 1 || true)
+[ -f "$UBOOT_CFG" ] || { echo "Compiled U-Boot .config not found under $WORKDIR/build_dir" >&2; exit 1; }
+grep -Fxq 'CONFIG_ROCKCHIP_EXTERNAL_TPL=y' "$UBOOT_CFG" || { echo "CONFIG_ROCKCHIP_EXTERNAL_TPL=y missing from $UBOOT_CFG" >&2; exit 1; }
+grep -Fxq '# CONFIG_TPL is not set' "$UBOOT_CFG" || { echo "CONFIG_TPL still enabled in $UBOOT_CFG" >&2; exit 1; }
 
-	DTB=$(find "$WORKDIR/build_dir" -maxdepth 9 \( -path '*/arch/arm64/boot/dts/rockchip/rk3399-fine3399.dtb' -o -name 'image-rk3399-fine3399.dtb' \) | head -n 1 || true)
-	UBOOT_BIN=$(find "$WORKDIR/staging_dir" -maxdepth 4 -name 'fine3399-rk3399-u-boot-rockchip.bin' | head -n 1 || true)
-	UBOOT_BUILD_DIR=$(find "$WORKDIR/build_dir" -maxdepth 4 -type d -path '*/u-boot-fine3399-rk3399/u-boot-*' | head -n 1 || true)
-	LINUX_BUILD_DIR=$(dirname "$LINUX_CFG")
-	TOOLCHAIN_BIN=$(find "$WORKDIR/staging_dir" -maxdepth 2 -type d -path '*/toolchain-*/bin' | head -n 1 || true)
-	LCD_KO=$(find "$WORKDIR/build_dir" -maxdepth 5 -name 'fb_fine3399_st7735s.ko' | head -n 1 || true)
-	LCD_BIN=$(find "$WORKDIR/build_dir" -maxdepth 5 -path '*/fine3399-lcd-*/fine3399-lcd' -type f | head -n 1 || true)
+run_make "Board stage 3/3: Fine3399 LCD driver, daemon, and Wi-Fi NVRAM" \
+	package/feeds/fine3399/fine3399-st7735s/compile \
+	package/feeds/fine3399/fine3399-lcd/compile \
+	package/feeds/fine3399/fine3399-wifi-nvram/compile
 
-	[ -s "$UBOOT_BIN" ] || { echo "Board-only check missing U-Boot binary: fine3399-rk3399-u-boot-rockchip.bin" >&2; exit 1; }
-	[ -d "$UBOOT_BUILD_DIR" ] || { echo "Board-only check missing U-Boot build dir under $WORKDIR/build_dir" >&2; exit 1; }
-	[ -s "$LCD_KO" ] || { echo "Board-only check missing ST7735S kmod: fb_fine3399_st7735s.ko" >&2; exit 1; }
-	[ -s "$LCD_BIN" ] || { echo "Board-only check missing fine3399-lcd binary" >&2; exit 1; }
-
-	cp "$UBOOT_BIN" "$BOARD_OUT/"
-	cp "$LCD_KO" "$BOARD_OUT/"
-	cp "$LCD_BIN" "$BOARD_OUT/"
-	[ -n "$DTB" ] && [ -s "$DTB" ] && cp "$DTB" "$BOARD_OUT/rk3399-fine3399.dtb"
-
-	PCTL_FIX=0
-	if [ -f "$WORKDIR/package/boot/uboot-rockchip/patches/997-rk3399-fix-pctl-start-grf-writes.patch" ]; then
-		PCTL_FIX=1
-	fi
-	ID_D0P0="f3399-${FINE3399_REPO_REV}-diag0-pmic0-pctl${PCTL_FIX}"
-	ID_D1P0="f3399-${FINE3399_REPO_REV}-diag1-pmic0-pctl${PCTL_FIX}"
-	ID_D1P1="f3399-${FINE3399_REPO_REV}-diag1-pmic1-pctl${PCTL_FIX}"
-
-	echo "==> Snapshotting U-Boot ($ID_D0P0)"
-	cp "$UBOOT_BIN" "$BOARD_OUT/fine3399-rk3399-u-boot-rockchip-${ID_D0P0}.bin"
-	python3 "$REPO_DIR/tools/inspect_board_artifacts.py" snapshot-uboot \
-		--uboot-build-dir "$UBOOT_BUILD_DIR" \
-		--out-dir "$BOARD_OUT/uboot-diag0-pmic0" \
-		${TOOLCHAIN_BIN:+--toolchain-bin "$TOOLCHAIN_BIN"} \
-		--expected-build-id "$ID_D0P0" \
-		--label diag0-pmic0
-
-	echo "==> Testing patched DDR diagnostics with simulated I2C and handoff RAM"
-	python3 "$REPO_DIR/tests/check_ddr_diag.py" "$UBOOT_BUILD_DIR" | tee "$BOARD_OUT/ddr-host-test.txt"
-
-	echo "==> Building isolated U-Boot ($ID_D1P0, CCACHE_DISABLE=1)"
-	make package/boot/uboot-rockchip/clean -j"$JOBS"
-	(
-		export CCACHE_DISABLE=1
-		run_make "Board stage 2b: U-Boot 2025.10 (diag1-pmic0)" \
-			package/boot/uboot-rockchip/compile \
-			FINE3399_DDR_DIAG=1 FINE3399_DDR_DIAG_PMIC=0 FINE3399_REPO_REV="$FINE3399_REPO_REV"
-	)
-	UBOOT_BUILD_DIR=$(find "$WORKDIR/build_dir" -maxdepth 4 -type d -path '*/u-boot-fine3399-rk3399/u-boot-*' | head -n 1 || true)
-	[ -d "$UBOOT_BUILD_DIR" ] || { echo "diag1-pmic0 build missing U-Boot build dir" >&2; exit 1; }
-	cp "$UBOOT_BIN" "$BOARD_OUT/fine3399-rk3399-u-boot-rockchip-${ID_D1P0}.bin"
-	python3 "$REPO_DIR/tools/inspect_board_artifacts.py" snapshot-uboot \
-		--uboot-build-dir "$UBOOT_BUILD_DIR" \
-		--out-dir "$BOARD_OUT/uboot-diag1-pmic0" \
-		${TOOLCHAIN_BIN:+--toolchain-bin "$TOOLCHAIN_BIN"} \
-		--expected-build-id "$ID_D1P0" \
-		--label diag1-pmic0
-
-	echo "==> Building isolated U-Boot ($ID_D1P1, CCACHE_DISABLE=1)"
-	make package/boot/uboot-rockchip/clean -j"$JOBS"
-	(
-		export CCACHE_DISABLE=1
-		run_make "Board stage 2c: U-Boot 2025.10 (diag1-pmic1)" \
-			package/boot/uboot-rockchip/compile \
-			FINE3399_DDR_DIAG=1 FINE3399_DDR_DIAG_PMIC=1 FINE3399_REPO_REV="$FINE3399_REPO_REV"
-	)
-	UBOOT_BUILD_DIR=$(find "$WORKDIR/build_dir" -maxdepth 4 -type d -path '*/u-boot-fine3399-rk3399/u-boot-*' | head -n 1 || true)
-	[ -d "$UBOOT_BUILD_DIR" ] || { echo "diag1-pmic1 build missing U-Boot build dir" >&2; exit 1; }
-	cp "$UBOOT_BIN" "$BOARD_OUT/fine3399-rk3399-u-boot-rockchip-${ID_D1P1}.bin"
-	python3 "$REPO_DIR/tools/inspect_board_artifacts.py" snapshot-uboot \
-		--uboot-build-dir "$UBOOT_BUILD_DIR" \
-		--out-dir "$BOARD_OUT/uboot-diag1-pmic1" \
-		${TOOLCHAIN_BIN:+--toolchain-bin "$TOOLCHAIN_BIN"} \
-		--expected-build-id "$ID_D1P1" \
-		--label diag1-pmic1
-
-	# Restore default (diag0-pmic0) U-Boot binary in staging_dir and clear build dir so a
-	# reused local workdir never ships diagnostic U-Boot by accident.
-	make package/boot/uboot-rockchip/clean -j"$JOBS"
-	mkdir -p "$(dirname "$UBOOT_BIN")"
-	cp "$BOARD_OUT/fine3399-rk3399-u-boot-rockchip.bin" "$UBOOT_BIN"
-
-	(
-		cd "$BOARD_OUT"
-		sha256sum \
-			"fine3399-rk3399-u-boot-rockchip-${ID_D0P0}.bin" \
-			"fine3399-rk3399-u-boot-rockchip-${ID_D1P0}.bin" \
-			"fine3399-rk3399-u-boot-rockchip-${ID_D1P1}.bin" > MANIFEST.sha256
-	)
-
-	echo "==> Generating 3-variant board audit & comparison report"
-	python3 "$REPO_DIR/tools/inspect_board_artifacts.py" report \
-		--diag0-dir "$BOARD_OUT/uboot-diag0-pmic0" \
-		--diag1-pmic0-dir "$BOARD_OUT/uboot-diag1-pmic0" \
-		--diag1-pmic1-dir "$BOARD_OUT/uboot-diag1-pmic1" \
-		--kernel-out "$BOARD_OUT/kernel" \
-		--linux-build-dir "$LINUX_BUILD_DIR" \
-		${DTB:+--linux-dtb "$DTB"} \
-		--out "$BOARD_OUT/board-diag-report.txt"
-
-	ls -lh "$BOARD_OUT"
-	echo "==> Board-only verification complete: $BOARD_OUT"
-	exit 0
-fi
-
-run_make "Full firmware build (diag=$DDR_DIAG pmic=$DDR_DIAG_PMIC)" world \
-	FINE3399_DDR_DIAG="$DDR_DIAG" FINE3399_DDR_DIAG_PMIC="$DDR_DIAG_PMIC" FINE3399_REPO_REV="$FINE3399_REPO_REV"
+run_make "Full firmware build" world
 
 # Record hostpkg stamp paths inside staging_dir/hostpkg so CI can cache
 # staging_dir/hostpkg cleanly without archiving GBs of build_dir/hostpkg sources.

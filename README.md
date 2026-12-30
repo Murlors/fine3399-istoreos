@@ -5,7 +5,7 @@
 相比 `armsr + ophub` 二次打包路线，本仓库直接将 Fine3399 移植进 iStoreOS 原生源码树：
 
 - **原生三层分区，升级保留数据**：`64 MiB boot` + `256 MiB 只读 SquashFS` + `ext4 独立 overlay`。首次开机自动扩展 `overlay` 吃满剩余空间；后续 OTA 或网页 `sysupgrade` 升级默认保留系统配置、自定义脚本与 iStore 后装插件。
-- **内核与硬件驱动同源**：主线 `U-Boot 2025.10` + `Linux 6.12`，内置 ST7735S 小屏驱动、双千兆口大核中断优化与常用代理内核模块，无 `kmod-*` 版本错配。
+- **内核与硬件驱动同源**：主线 `U-Boot 2025.10`（搭配 Rockchip 官方 `rk3399_ddr_800MHz_v1.30.bin` LPDDR4 TPL 与开源 TF-A）+ `Linux 6.12`，内置 ST7735S 小屏驱动、双千兆口大核中断优化与常用代理内核模块，无 `kmod-*` 版本错配。
 - **对齐官方基线 + 原生 OTA**：锁定 KoolCenter 官方同芯片 `r4s`（RK3399）正式版源码与 feeds，支持后台一键在线升级。
 
 ---
@@ -76,12 +76,13 @@ sync
 - **外观与底图**：内置 4 套配色（默认 `haruka_ice`），支持网页上传裁剪自定义待机底图（保存在 `/etc/fine3399-lcd/`，升级保留）；
 - **亮度与预览**：支持页面顶部实时画面预览、硬件 PWM0 1–10 级调光与夜间定时息屏。
 
-### 5. 日常升级
+### 5. 日常升级与救砖
 
-已在原生 `25.12` 系列运行后，升级默认保留全部配置与后装插件：
+已在原生 `25.12` 系列运行后，日常升级默认保留配置、后装插件与现有 eMMC 引导区：
 
 - **在线升级**：后台 **「系统 → 在线升级（OTA）」** 一键检测并升级；
-- **手动升级**：后台 **「系统 → 备份与升级」** 上传新版 `*-fine3399-squashfs-sysupgrade.img.gz` 并勾选 **保留配置**。
+- **手动升级**：后台 **「系统 → 备份与升级」** 上传新版 `*-fine3399-squashfs-sysupgrade.img.gz` 并勾选 **保留配置**；
+- **MaskROM 整盘直刷（救砖 / 全新写入 eMMC）**：解压 `.img.gz` 得到 `.img`，在 RKDevTool 中第 1 行勾选 `LoaderToDDR` 载入 `rk3399_loader_v1.30.130.bin`，第 2 行地址填 `0x00000000` 并选择解压后的 `.img` 执行写入（一次性写入分区表、U-Boot、`boot` 与 `rootfs`，无需勾选 `Loader`）。
 
 ---
 
@@ -98,9 +99,8 @@ sync
 
 Fork 仓库并在 **Settings → Actions → General** 开启读写及 PR 权限即可使用：
 
-- **`CI Test`**：推送 / PR 时自动运行语法检查与单元测试（`make test`）；
 - **`Check Upstream iStoreOS Release`**：每周自动检测 KoolCenter 官方 `r4s` 新版本，有更新时自动创建或刷新同步 PR；
-- **`Build Fine3399 iStoreOS`**：手动触发构建，支持 `full`（源码全量编译）与 `imagebuilder`（复用缓存 ~2 分钟快速重打包）；默认 `publish_release=true`，校验通过后自动发正式 Release 并更新 OTA 通道（仅验证编译可取消勾选）。
+- **`Build Fine3399 iStoreOS`**：手动触发构建（前置自动执行 `make test`），支持 `full`（源码全量编译）与 `imagebuilder`（复用缓存 ~2 分钟快速重打包）；默认 `publish_release=true`，校验通过后自动发正式 Release 并更新 OTA 通道（仅验证编译可取消勾选）。
 
 ### 本地 Linux 构建
 

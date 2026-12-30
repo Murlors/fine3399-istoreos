@@ -1,4 +1,4 @@
-.PHONY: test check-upstream prepare build board-only verify clean
+.PHONY: test check-upstream prepare build verify clean
 
 LOCK_FILE ?= upstream.lock.json
 WORKDIR ?= build/istoreos
@@ -16,9 +16,6 @@ check-upstream:
 prepare:
 	./scripts/prepare-source.sh --lock $(LOCK_FILE) --workdir $(WORKDIR)
 	./scripts/apply.sh --workdir $(WORKDIR) $(if $(OTA_URL_BASE),--ota-url-base $(OTA_URL_BASE))
-
-board-only: prepare
-	./scripts/build-firmware.sh --workdir $(WORKDIR) --lock $(LOCK_FILE) --board-only
 
 build: prepare
 	./scripts/build-firmware.sh --workdir $(WORKDIR) --lock $(LOCK_FILE)

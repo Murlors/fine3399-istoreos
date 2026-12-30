@@ -1,11 +1,2 @@
 CONFIG_STAGING=y
 CONFIG_NVME_HWMON=y
-
-# Diagnostics: expose running kernel config at /proc/config.gz (read-only, ~50 KiB)
-CONFIG_IKCONFIG=y
-CONFIG_IKCONFIG_PROC=y
-
-# Early boot memory pattern test: compiled in, disabled by default (memtest_pattern=0).
-# Note: /boot/boot.scr loads bootEnv.txt (extraargs) on EVERY boot; removing extraargs
-# is required to stop running memtest on subsequent boots.
-CONFIG_MEMTEST=y

@@ -26,6 +26,7 @@ for required in \
 	"$WORKDIR/target/linux/rockchip/image/armv8.mk" \
 	"$WORKDIR/target/linux/rockchip/modules.mk" \
 	"$WORKDIR/target/linux/rockchip/armv8/config-6.12" \
+	"$WORKDIR/package/boot/rkbin/Makefile" \
 	"$WORKDIR/package/boot/uboot-rockchip/Makefile" \
 	"$WORKDIR/target/linux/rockchip/armv8/base-files/lib/board/init.sh" \
 	"$WORKDIR/target/linux/rockchip/armv8/base-files/lib/upgrade/ota.sh"; do
@@ -112,6 +113,42 @@ for raw in add_path.read_text(encoding="utf-8").splitlines():
 cfg_path.write_text(text, encoding="utf-8")
 PY
 
+echo "==> Registering rk3399-tpl (rk3399_ddr_800MHz_v1.30.bin) in package/boot/rkbin/Makefile"
+python3 - "$WORKDIR/package/boot/rkbin/Makefile" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+mk_path = Path(sys.argv[1])
+text = mk_path.read_text(encoding="utf-8")
+
+marker = "TFA_TARGETS:= \\\n"
+if marker not in text:
+    raise SystemExit("TFA_TARGETS marker not found in rkbin/Makefile")
+
+block = (
+    "define Trusted-Firmware-A/rk3399-tpl\n"
+    "  NAME:=Rockchip RK3399 SoCs\n"
+    "  BUILD_SUBTARGET:=armv8\n"
+    "  TPL:=rk33/rk3399_ddr_800MHz_v1.30.bin\n"
+    "endef"
+)
+
+existing = re.compile(
+    r"define Trusted-Firmware-A/rk3399-tpl\n.*?^endef",
+    re.MULTILINE | re.DOTALL,
+)
+if existing.search(text):
+    text = existing.sub(block, text, count=1)
+else:
+    text = text.replace(marker, block + "\n\n" + marker, 1)
+
+if "\trk3399-tpl \\" not in text:
+    text = text.replace(marker, marker + "\trk3399-tpl \\\n", 1)
+
+mk_path.write_text(text, encoding="utf-8")
+PY
+
 if [ -d "$REPO_DIR/board/uboot/patches" ]; then
 	echo "==> Installing Fine3399 U-Boot 2025.10 patches into package/boot/uboot-rockchip/patches/"
 	mkdir -p "$WORKDIR/package/boot/uboot-rockchip/patches"
@@ -130,18 +167,13 @@ python3 "$REPO_DIR/tools/mkpatch.py" \
 	"rk3399-fine3399-u-boot.dtsi:arch/arm/dts/rk3399-fine3399-u-boot.dtsi"
 
 echo "==> Registering fine3399-rk3399 in package/boot/uboot-rockchip/Makefile"
-REPO_REV=$(git -C "$REPO_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo "nogit")
-if [ "$REPO_REV" != "nogit" ] && [ -n "$(git -C "$REPO_DIR" status --porcelain 2>/dev/null || true)" ]; then
-	REPO_REV="${REPO_REV}-dirty"
-fi
-python3 - "$WORKDIR/package/boot/uboot-rockchip/Makefile" "$REPO_DIR/board/uboot.mk" "$REPO_REV" <<'PY'
+python3 - "$WORKDIR/package/boot/uboot-rockchip/Makefile" "$REPO_DIR/board/uboot.mk" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 mk_path = Path(sys.argv[1])
 uboot_block = Path(sys.argv[2]).read_text(encoding="utf-8").strip("\n")
-repo_rev = sys.argv[3]
 text = mk_path.read_text(encoding="utf-8")
 
 marker = "UBOOT_TARGETS := \\\n"
@@ -164,50 +196,6 @@ else:
 
 if "  fine3399-rk3399 \\" not in text:
     text = text.replace(marker, marker + "  fine3399-rk3399 \\\n", 1)
-
-diag_begin = "# fine3399: begin build-id and ddr-diag mapping"
-diag_end = "# fine3399: end build-id and ddr-diag mapping"
-diag_block = (
-    f"{diag_begin}\n"
-    "FINE3399_DDR_DIAG ?= 0\n"
-    "FINE3399_DDR_DIAG_PMIC ?= 0\n"
-    f"FINE3399_REPO_REV ?= {repo_rev}\n"
-    "FINE3399_PCTL_FIX := $(if $(wildcard $(CURDIR)/patches/997-rk3399-fix-pctl-start-grf-writes.patch),1,0)\n"
-    "FINE3399_BUILD_ID := f3399-$(FINE3399_REPO_REV)-diag$(FINE3399_DDR_DIAG)-pmic$(FINE3399_DDR_DIAG_PMIC)-pctl$(FINE3399_PCTL_FIX)\n"
-    "ifeq ($(FINE3399_DDR_DIAG),1)\n"
-    "  ifeq ($(FINE3399_DDR_DIAG_PMIC),1)\n"
-    "    UBOOT_CUSTOMIZE_CONFIG += --enable FINE3399_DDR_DIAG --enable FINE3399_DDR_DIAG_PMIC --enable OF_BOARD_SETUP --set-str FINE3399_BUILD_ID $(FINE3399_BUILD_ID)\n"
-    "  else ifeq ($(FINE3399_DDR_DIAG_PMIC),0)\n"
-    "    UBOOT_CUSTOMIZE_CONFIG += --enable FINE3399_DDR_DIAG --disable FINE3399_DDR_DIAG_PMIC --enable OF_BOARD_SETUP --set-str FINE3399_BUILD_ID $(FINE3399_BUILD_ID)\n"
-    "  else\n"
-    "    $(error Invalid FINE3399_DDR_DIAG_PMIC=$(FINE3399_DDR_DIAG_PMIC); expected 0 or 1)\n"
-    "  endif\n"
-    "else ifeq ($(FINE3399_DDR_DIAG),0)\n"
-    "  ifneq ($(FINE3399_DDR_DIAG_PMIC),0)\n"
-    "    $(error Invalid combination FINE3399_DDR_DIAG=0 with FINE3399_DDR_DIAG_PMIC=$(FINE3399_DDR_DIAG_PMIC); diag0-pmic1 is forbidden)\n"
-    "  endif\n"
-    "  UBOOT_CUSTOMIZE_CONFIG += --disable FINE3399_DDR_DIAG --disable FINE3399_DDR_DIAG_PMIC --disable OF_BOARD_SETUP\n"
-    "else\n"
-    "  $(error Invalid FINE3399_DDR_DIAG=$(FINE3399_DDR_DIAG); expected 0 or 1)\n"
-    "endif\n"
-    "UBOOT_MAKE_FLAGS += LOCALVERSION=\"-OpenWrt-$(REVISION)-$(FINE3399_BUILD_ID)\"\n"
-    f"{diag_end}\n"
-)
-
-existing_diag = re.compile(
-    rf"{re.escape(diag_begin)}\n.*?{re.escape(diag_end)}\n?",
-    re.DOTALL,
-)
-if existing_diag.search(text):
-    text = existing_diag.sub(lambda _: diag_block, text, count=1)
-else:
-    anchor = "UBOOT_MAKE_FLAGS +="
-    if anchor in text:
-        text = text.replace(anchor, diag_block + "\n" + anchor, 1)
-    else:
-        if text and not text.endswith("\n"):
-            text += "\n"
-        text += "\n" + diag_block
 
 mk_path.write_text(text, encoding="utf-8")
 PY
@@ -544,6 +532,7 @@ chmod 755 "$WORKDIR/files/etc/board.d/"* "$WORKDIR/files/etc/uci-defaults/"* 2>/
 # kernel/target metadata so defconfig always rescans the patched definitions.
 rm -f \
 	"$WORKDIR/tmp/info/.packageinfo-kernel_linux" \
+	"$WORKDIR/tmp/info/.packageinfo-boot_"* \
 	"$WORKDIR/tmp/.packageinfo" \
 	"$WORKDIR/tmp/.targetinfo" \
 	"$WORKDIR/tmp/info/.targetinfo-"* 2>/dev/null || true
