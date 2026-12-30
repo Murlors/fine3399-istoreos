@@ -14,14 +14,14 @@
 
 | 项目 | 说明 |
 | --- | --- |
-| **处理器 / 内存** | RK3399（4×A53 + 2×A72）/ 4 GB LPDDR4 |
+| **处理器 / 内存** | RK3399（4×A53 + 2×A72）/ 4 GB LPDDR4（856 MHz，Rockchip 官方 v1.30 TPL） |
 | **WAN 口（`eth0`）** | 板载千兆 GMAC（RTL8211），稳定 MAC，硬中断绑 CPU4 大核并开启多核 RPS 分流 |
 | **LAN 口（`eth1`）** | USB 3.0 千兆网卡（RTL8152/RTL8153B），稳定 MAC，硬中断绑 CPU5 大核并开启多核 RPS 分流 |
 | **0.96 寸小屏** | ST7735S 160×80 默认启用，支持硬件 PWM0 1–10 级调光、LuCI 实时预览与自定义底图 |
 | **存储与显示** | 支持板载 eMMC、TF 卡、PCIe NVMe（含 SMART / 温度）及 HDMI 输出 |
 | **无线（BCM43362）** | 内置固件与 NVRAM，国家码默认 `CN`，出厂默认关闭无线 AP |
 | **默认后台** | **`http://192.168.100.1`**（局域网使用路由器 DNS 时也可用 **`http://fine3399.lan`**），用户名 `root` |
-| **常用套件** | 内置 iStore 商店、Docker、BBR 及常用代理内核模块；其他应用可按需通过商店或 Docker 安装 |
+| **常用套件** | 内置 iStore 商店、Docker（默认数据目录 `/overlay/docker/engine`）、BBR 及常用代理内核模块；其他应用可按需通过商店或 Docker 安装 |
 
 ---
 
@@ -76,13 +76,26 @@ sync
 - **外观与底图**：内置 4 套配色（默认 `haruka_ice`），支持网页上传裁剪自定义待机底图（保存在 `/etc/fine3399-lcd/`，升级保留）；
 - **亮度与预览**：支持页面顶部实时画面预览、硬件 PWM0 1–10 级调光与夜间定时息屏。
 
-### 5. 日常升级与救砖
+### 5. 日常升级
 
 已在原生 `25.12` 系列运行后，日常升级默认保留配置、后装插件与现有 eMMC 引导区：
 
 - **在线升级**：后台 **「系统 → 在线升级（OTA）」** 一键检测并升级；
-- **手动升级**：后台 **「系统 → 备份与升级」** 上传新版 `*-fine3399-squashfs-sysupgrade.img.gz` 并勾选 **保留配置**；
-- **MaskROM 整盘直刷（救砖 / 全新写入 eMMC）**：解压 `.img.gz` 得到 `.img`，在 RKDevTool 中第 1 行勾选 `LoaderToDDR` 载入 `rk3399_loader_v1.30.130.bin`，第 2 行地址填 `0x00000000` 并选择解压后的 `.img` 执行写入（一次性写入分区表、U-Boot、`boot` 与 `rootfs`，无需勾选 `Loader`）。
+- **手动升级**：后台 **「系统 → 备份与升级」** 上传新版 `*-fine3399-squashfs-sysupgrade.img.gz` 并勾选 **保留配置**。
+
+### 6. MaskROM 整盘直刷（救砖 / 全新写入 eMMC）
+
+需要从零重写 eMMC（包括更新 U-Boot 引导区或救砖）时，可直接在 Windows 下通过 RKDevTool 整盘写入：
+
+1. **准备文件与驱动**：
+   - 下载并安装 USB 驱动 [DriverAssitant v5.14](https://dl.radxa.com/tools/windows/DriverAssitant_v5.14.zip) 与烧录工具 [RKDevTool v3.37](https://dl.radxa.com/tools/windows/RKDevTool_Release_v3.37.zip)；
+   - 准备 `rk3399_loader_v1.30.130.bin`（可在 Release 附件直接下载，或使用 Radxa 提供的 [rk3399_loader_v1.27.126.bin](https://dl.radxa.com/rockpi4/images/loader/rk3399_loader_v1.27.126.bin)）；
+   - 将下载的 `*-fine3399-squashfs-sysupgrade.img.gz` **解压得到 `.img`**。
+2. **进入 MaskROM 模式**：设备断电并拔出 TF 卡，按住/短接 MaskROM 按键或触点，使用 USB 线连接电脑并上电，直到 RKDevTool 底部提示 **`发现一个 MASKROM 设备`**。
+3. **配置并写入**：
+   - 第 1 行勾选 **`LoaderToDDR`**，选择 Loader 文件；
+   - 第 2 行地址填 **`0x00000000`**，选择解压后的 `.img`；
+   - 确认仅勾选以上两行后点击 **执行**，等待写入完成并自动重启即可。
 
 ---
 
@@ -126,5 +139,5 @@ files/               # 运行期覆盖（网口顺序/MAC、overlay 自动扩容
 scripts/             # 源码准备、板级注入与构建脚本
 tools/               # 上游检测、镜像校验与 OTA 元数据脚本
 tests/               # 本地单元测试
-.github/workflows/   # CI、上游检测与固件构建工作流
+.github/workflows/   # 上游检测与固件构建工作流
 ```
