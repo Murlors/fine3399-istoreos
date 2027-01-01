@@ -163,6 +163,75 @@ class RepoContractTests(unittest.TestCase):
         if node:
             subprocess.run([node, "--check", str(luci_dir / "files/www/luci-static/resources/view/fine3399-lcd/config.js")], check=True)
 
+    def test_ota_metadata_markdown_sync_and_index_cap(self) -> None:
+        script = REPO_ROOT / "tools/generate_ota_metadata.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            existing_latest = tmp_path / "version.latest.v2"
+            existing_latest.write_text(
+                "[istoreos-25.12.7-2026123117-fine3399-squashfs-sysupgrade.img.gz]"
+                "(istoreos-25.12.7-2026123117-fine3399-squashfs-sysupgrade.img.gz)\n"
+                "SHA256: " + "a" * 64 + "\n"
+                "MD5: " + "b" * 32 + "\n\n"
+                "old notes\n",
+                encoding="utf-8",
+            )
+            notes_md = tmp_path / "release.md"
+            notes_md.write_text(
+                "## Fine3399 iStoreOS `25.12.7-2026123117`\n\n"
+                "> [!NOTE]\n"
+                "> **说明**：测试 [链接](https://example.invalid) 与 `code`。\n\n"
+                "---\n\n"
+                "### 更新内容\n\n"
+                "- 切换到 **`luci-app-unishare`**\n\n"
+                "### 升级与下载\n\n"
+                "- 不应出现在 OTA 摘要中的下载段\n\n"
+                "### 固件信息\n\n"
+                "- SHA256 重复段\n",
+                encoding="utf-8",
+            )
+            existing_index = tmp_path / "version.index.v2"
+            existing_index.write_text(
+                "25.12.7-2026123023\n25.12.7-2026122818\n",
+                encoding="utf-8",
+            )
+            out_dir = tmp_path / "out"
+            subprocess.run(
+                [
+                    "python3",
+                    str(script),
+                    "--sync-ota",
+                    "--existing-latest",
+                    str(existing_latest),
+                    "--existing-index",
+                    str(existing_index),
+                    "--notes-file",
+                    str(notes_md),
+                    "--repo",
+                    "Murlors/fine3399-istoreos",
+                    "--output-dir",
+                    str(out_dir),
+                ],
+                check=True,
+            )
+
+            latest_out = (out_dir / "version.latest.v2").read_text(encoding="utf-8")
+            self.assertIn("SHA256: " + "a" * 64, latest_out)
+            self.assertIn("MD5: " + "b" * 32, latest_out)
+            self.assertIn("【更新内容】", latest_out)
+            self.assertIn("切换到 luci-app-unishare", latest_out)
+            self.assertNotIn("`", latest_out)
+            self.assertNotIn("[!NOTE]", latest_out)
+            self.assertNotIn("不应出现在 OTA 摘要中", latest_out)
+            self.assertNotIn("SHA256 重复段", latest_out)
+
+            index_lines = (out_dir / "version.index.v2").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(index_lines, ["25.12.7-2026123117"])
+            self.assertEqual(list(out_dir.glob("log-*.log")), [])
+
+            footer = (out_dir / "ota.footer.html").read_text(encoding="utf-8")
+            self.assertIn("https://github.com/Murlors/fine3399-istoreos/releases", footer)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,61 @@
+name: Sync OTA Release Notes
+
+on:
+  release:
+    types: [published, edited, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-ota-notes
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.event_name == 'workflow_dispatch' || (github.event.release.prerelease == false && github.event.release.draft == false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sync formal Release notes into OTA channel
+        run: |
+          mkdir -p /tmp/ota-in /tmp/ota-out
+
+          if ! gh release download ota --pattern "version.latest.v2" --dir /tmp/ota-in 2>/dev/null; then
+            echo "OTA channel release or version.latest.v2 not found; nothing to sync."
+            exit 0
+          fi
+
+          # Derive the version currently served by ota/version.latest.v2 so editing
+          # an older Release never overwrites the active OTA firmware's notes.
+          ota_ver=$(sed -n '1s/.*istoreos-\([0-9][0-9.]*-[0-9]*\)-fine3399-.*/\1/p' /tmp/ota-in/version.latest.v2)
+          if [ -z "$ota_ver" ]; then
+            echo "Could not parse firmware version from ota/version.latest.v2" >&2
+            exit 1
+          fi
+
+          tag="v${ota_ver}"
+          if gh release view "$tag" --json body --jq '.body' > /tmp/ota-in/release.md 2>/dev/null; then
+            echo "==> Syncing OTA notes from formal Release $tag"
+          else
+            echo "Formal Release $tag not found; skipping." >&2
+            exit 0
+          fi
+
+          python3 tools/generate_ota_metadata.py \
+            --sync-ota \
+            --existing-latest /tmp/ota-in/version.latest.v2 \
+            --notes-file /tmp/ota-in/release.md \
+            --repo "${{ github.repository }}" \
+            --output-dir /tmp/ota-out
+
+          gh release upload ota \
+            /tmp/ota-out/version.latest.v2 \
+            /tmp/ota-out/version.index.v2 \
+            /tmp/ota-out/ota.footer.html \
+            --clobber
